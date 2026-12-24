@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v9, release build - no diagnostics)
+// DuoShim (rotate-to-fill v10, release build - no diagnostics)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -12,7 +12,7 @@
 //      landscape window / view / GL viewport from the very first frame
 //      (before the UIScene even connects).
 //   2. The SDL view's design size is pinned once and normalized to landscape.
-//   3. DuoFitView adapts the pinned design to the current window shape:
+//   3. DuoApplyFit adapts the pinned design to the current window shape:
 //        - same orientation -> independent kx/ky scale, fills edge to edge
 //          (also removes the ~2mm black bars on the outer display);
 //        - opposite orientation -> rotate 90 degrees and scale to fill.
@@ -34,6 +34,17 @@
 //       hit-testing always sees up-to-date geometry;
 //     * the on-screen debug label / marker strings are gone.
 //
+// v10 changes (one-off dead touch when unfolding the phone during the launch
+// splash):
+//   SDL_uikitview keeps the first finger's UITouch* in an ivar and only sends
+//   mouse down/up (which the game's UI uses) while that pointer is NULL; it is
+//   cleared only in touchesEnded:/touchesCancelled:. If a touch is interrupted
+//   by a display/fold transition and UIKit never delivers the matching end to
+//   the SDL view, that pointer stays set forever and every later tap is
+//   swallowed. v10 adds a stale-touch guard in the UIWindow sendEvent: hook:
+//   if the stored UITouch* is not among the live touches of the current touch
+//   event, it is cleared, so the next tap is delivered normally.
+//
 // Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 //   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
@@ -46,6 +57,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dispatch/dispatch.h>
+#import <string.h>
 
 static NSHashTable<UIWindow *> *gPendingWindows;
 static UIWindowScene *gScene;
@@ -253,6 +265,50 @@ static void DuoFitWindow(UIWindow *w) {
     DuoApplyFit(v);
 }
 
+// ---- Stale-touch guard ----------------------------------------------------------------------
+// SDL_uikitview stores the first finger's UITouch* (type @"UITouch") and only
+// emits mouse down/up while it is NULL. A touch that is interrupted by a
+// fold / display transition can end without the SDL view ever seeing
+// touchesEnded:, leaving that pointer dangling and all later taps dead.
+// We never dereference the stored pointer: if it is not one of the live touch
+// objects in the current event, it is stale and gets cleared.
+static Ivar DuoTouchIvarForView(UIView *v) {
+    static Class cachedClass;
+    static Ivar cachedIvar;
+    Class c = object_getClass(v);
+    if (c == cachedClass && cachedIvar) return cachedIvar;
+    Ivar found = NULL;
+    for (Class k = c; k && !found; k = class_getSuperclass(k)) {
+        unsigned int n = 0;
+        Ivar *list = class_copyIvarList(k, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *ty = ivar_getTypeEncoding(list[i]);
+            if (ty && ty[0] == '@' && strstr(ty, "UITouch")) { found = list[i]; break; }
+        }
+        free(list);
+    }
+    cachedClass = c;
+    cachedIvar = found;
+    return found;
+}
+
+static void DuoHealStaleTouch(UIWindow *w, UIEvent *event) {
+    if (event.type != UIEventTypeTouches) return;
+    UIView *v = w.rootViewController.viewIfLoaded;
+    if (!v || v.window != w) return;
+    NSSet *all = event.allTouches;
+    if (all.count == 0) return;
+    Ivar iv = DuoTouchIvarForView(v);
+    if (!iv) return;
+    id stored = object_getIvar(v, iv);
+    if (!stored) return;
+    for (id t in all) {
+        if (t == stored) return;   // still a live touch, leave it alone
+    }
+    object_setIvar(v, iv, nil);
+    NSLog(@"[DuoShim] cleared stale touch state");
+}
+
 static void DuoRefitAll(void) {
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:UIWindowScene.class]) continue;
@@ -281,6 +337,7 @@ static void DuoScheduleRefit(void) {
 // Refresh the fit right before UIKit hit-tests a touch event, so a tap is
 // never evaluated against geometry from before the last fold / rotation.
 - (void)duo_sendEvent:(UIEvent *)event {
+    DuoHealStaleTouch(self, event);
     DuoFitWindow(self);
     [self duo_sendEvent:event];
 }
@@ -358,5 +415,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v9)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v10)");
 }
