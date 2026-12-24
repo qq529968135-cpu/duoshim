@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill build)
+// DuoShim (rotate-to-fill v3 build)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -12,8 +12,14 @@
 //
 // This build makes all layers self-consistent WITHOUT relying on system
 // orientation locking:
-//   1. statusBarOrientation always reports LandscapeRight, so SDL always builds
-//      a landscape canvas and lays out the game in landscape (never portrait UI).
+//   1. statusBarOrientation follows the scene's REAL shape (landscape iff the
+//      scene bounds are wider than tall). Hard-coding landscape here made SDL
+//      build a landscape canvas inside a portrait window -> stretched picture,
+//      so it MUST be dynamic. In addition the scene delegate answers
+//      windowScene:supportedInterfaceOrientationsForWindowScene: with Landscape,
+//      asking the system (scene level, iOS 27 / iPhone Duo) to keep the outer
+//      display landscape; the inner display may still rotate natively and is
+//      handled by step 3.
 //   2. The SDL view's REAL drawable size is pinned once, untouched (no W/H swap).
 //   3. DuoFitView adapts the pinned design to the CURRENT window shape:
 //        - design and room have the SAME orientation -> independent kx/ky scale,
@@ -102,10 +108,17 @@ static void DuoAttach(UIWindow *w) {
 @interface UIApplication (DuoShim)
 @end
 @implementation UIApplication (DuoShim)
+// IMPORTANT: must follow the scene's REAL shape. Hard-coding landscape here makes
+// SDL build a landscape canvas (it trusts statusBarOrientation for W/H) while the
+// window is still portrait -> the picture gets stretched vertically on launch.
+// Dynamic answer keeps SDL's canvas dimensions equal to the real window, so the
+// game never stretches; DuoFitView (below) then scales / rotates it to fill.
 - (UIInterfaceOrientation)duo_statusBarOrientation {
     UIWindowScene *s = DuoCurrentScene();
     if (!s) return [self duo_statusBarOrientation];
-    return UIInterfaceOrientationLandscapeRight;
+    CGSize z = s.coordinateSpace.bounds.size;
+    return z.width >= z.height ? UIInterfaceOrientationLandscapeRight
+                               : UIInterfaceOrientationPortrait;
 }
 @end
 
@@ -210,6 +223,14 @@ static void DuoFitWindow(UIWindow *w) {
 @interface DuoSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
 @implementation DuoSceneDelegate
+// Scene-level orientation declaration (iOS 16+). iOS 27 uses the scene delegate's
+// answer for the outer display; the inner display may still rotate natively, which
+// DuoFitView handles via rotate-to-fill.
+- (UIInterfaceOrientationMask)windowScene:(UIWindowScene *)windowScene
+    supportedInterfaceOrientationsForWindowScene:(UITraitCollection *)traitCollection
+    API_AVAILABLE(ios(16.0)) {
+    return UIInterfaceOrientationMaskLandscape;
+}
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
     if (![scene isKindOfClass:UIWindowScene.class]) return;
     gScene = (UIWindowScene *)scene;
@@ -268,5 +289,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(mainScreen), @selector(duo_mainScreen));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill build)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v3 build)");
 }
