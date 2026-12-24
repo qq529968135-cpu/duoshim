@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v7 debug build)
+// DuoShim (rotate-to-fill v8 debug build)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -29,6 +29,17 @@
 //          never a half-cropped or stretched one.
 //      UIKit converts touches through the view transform automatically, so
 //      touch coordinates stay aligned with the rotated picture.
+//
+// v8 changes (root cause of "first launch fine, second launch shows only the
+// left 2/3"):
+//   SDL 2.0.3 builds its display/window/view during didFinishLaunching, before
+//   the UIScene connects. At that moment DuoCurrentScene() was nil, so
+//   duo_statusBarOrientation fell back to the real (portrait) orientation while
+//   -[UIScreen bounds] already returned landscape. SDL's consistency check then
+//   swapped the window to portrait -> GL viewport frozen at portrait 1398x2034
+//   while the view/drawable became landscape 2034x1398, so the picture was
+//   drawn into only the left 466/678 (68.7%) of the screen.
+//   Fix: statusBarOrientation now always returns LandscapeRight.
 //
 // v7 changes (root cause found from the v5 debug overlay):
 //   v5 reported scene=678x466 room=678x466 design=678x466 SCALE yet the picture
@@ -160,9 +171,14 @@ static void DuoAttach(UIWindow *w) {
 // making drawable == viewport, and DuoFitView then rotates that correct landscape
 // picture 90 degrees to fill the portrait window. (A dynamically-true-to-the-window
 // answer made SDL render a portrait canvas -> vertically stretched picture.)
+// IMPORTANT: must return landscape unconditionally, even before any scene is
+// connected. SDL creates its display/window/view during
+// application:didFinishLaunching, i.e. BEFORE the UIScene connects. Falling
+// back to the system's real orientation there (portrait) while -[UIScreen
+// bounds] already reports landscape made SDL's orientation-consistency check
+// swap the window size to portrait -> GL viewport frozen at 1398x2034, and the
+// picture ended up drawn in only the left 68.7% (466/678) of the screen.
 - (UIInterfaceOrientation)duo_statusBarOrientation {
-    UIWindowScene *s = DuoCurrentScene();
-    if (!s) return [self duo_statusBarOrientation];
     return UIInterfaceOrientationLandscapeRight;
 }
 @end
@@ -254,7 +270,7 @@ static void DuoFitView(UIView *v) {
 
     CGSize sb = sc ? sc.coordinateSpace.bounds.size : CGSizeZero;
     CGSize scr = sc ? sc.screen.bounds.size : CGSizeZero;
-    NSString *line = [NSString stringWithFormat:@"v7 scr=%.0fx%.0f scene=%.0fx%.0f win=%.0fx%.0f room=%.0fx%.0f design=%.0fx%.0f %@",
+    NSString *line = [NSString stringWithFormat:@"v8 scr=%.0fx%.0f scene=%.0fx%.0f win=%.0fx%.0f room=%.0fx%.0f design=%.0fx%.0f %@",
             scr.width, scr.height, sb.width, sb.height,
             win ? win.bounds.size.width : 0, win ? win.bounds.size.height : 0,
             room.width, room.height, design.width, design.height,
@@ -421,5 +437,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v7 debug build)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v8 debug build)");
 }
