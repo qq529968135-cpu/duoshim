@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v4 build)
+// DuoShim (rotate-to-fill v5 debug build)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -127,6 +127,24 @@ static void DuoAttach(UIWindow *w) {
 // space the window has now. UIKit converts touches through the transform automatically.
 static BOOL gFitting;
 static const void *kDesignKey = &kDesignKey;
+static UILabel *gDbg;
+static BOOL gDbgAdded;
+static void DuoDbg(NSString *s) {
+    if (!gDbgAdded) {
+        gDbgAdded = YES;
+        UIWindow *w = UIApplication.sharedApplication.windows.firstObject;
+        if (!w) { gDbgAdded = NO; return; }
+        gDbg = [[UILabel alloc] initWithFrame:CGRectMake(2, 2, 420, 34)];
+        gDbg.numberOfLines = 2;
+        gDbg.font = [UIFont systemFontOfSize:10];
+        gDbg.textColor = UIColor.yellowColor;
+        gDbg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+        gDbg.userInteractionEnabled = NO;
+        gDbg.tag = 0xD0D0;
+        [w addSubview:gDbg];
+    }
+    if (gDbg) { gDbg.text = s; [gDbg.superview bringSubviewToFront:gDbg]; }
+}
 
 static void DuoFitView(UIView *v) {
     NSValue *d = objc_getAssociatedObject(v, kDesignKey);
@@ -162,6 +180,11 @@ static void DuoFitView(UIView *v) {
     v.center = CGPointMake(room.width / 2, room.height / 2);
     v.transform = t;
     gFitting = NO;
+    UIWindowScene *sc = DuoCurrentScene();
+    DuoDbg([NSString stringWithFormat:@"v5 scene=%.0fx%.0f room=%.0fx%.0f design=%.0fx%.0f %@",
+            sc ? sc.coordinateSpace.bounds.size.width : 0, sc ? sc.coordinateSpace.bounds.size.height : 0,
+            room.width, room.height, design.width, design.height,
+            designLandscape == roomLandscape ? @"SCALE" : @"ROT90"]);
 }
 
 static void duo_pinned_setFrame(UIView *self, SEL _cmd, CGRect f) {
@@ -238,6 +261,9 @@ static void DuoFitWindow(UIWindow *w) {
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
     if (![scene isKindOfClass:UIWindowScene.class]) return;
     gScene = (UIWindowScene *)scene;
+    // Drop any saved scene state so a previous (bad) orientation doesn't stick
+    // across relaunches.
+    session.stateRestorationActivity = nil;
     NSLog(@"[DuoShim] scene connected bounds=%@ screen=%@ scale=%.1f", NSStringFromCGRect(gScene.coordinateSpace.bounds),
           NSStringFromCGRect(gScene.screen.bounds), gScene.screen.scale);
     for (UIWindow *w in gPendingWindows.allObjects) {
@@ -293,5 +319,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(mainScreen), @selector(duo_mainScreen));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v4 build)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v5 debug build)");
 }
