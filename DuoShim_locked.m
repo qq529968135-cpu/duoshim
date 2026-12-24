@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v15, diagnostic build)
+// DuoShim (rotate-to-fill v16, release build - no diagnostics)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -90,6 +90,16 @@
 //   tw (touch window is the strip window) vw (SDL view found) wn (# windows)
 //   ui (interaction enabled) hd (hidden) hc (hit kind at window centre)
 //   fr (SDL view frame) bd (bounds size) F (forwarded touches).
+////
+// v16 changes (release build):
+//   The on-screen diagnostic strip is removed completely (no overlay label, no
+//   counters, no hit-test on every event). v15's behaviour is unchanged:
+//   forwarding fallback for touches that miss the SDL view, touch-state repair,
+//   rotate-to-fill, constant landscape. Tested with v15: strip read
+//   "v15 w93 tb43 te44 pr43 k2 fo1 st0 b0 H0 F44" - every tap was forwarded to
+//   the SDL view (F=tb=pr=43) and the "tap right after launch kills touch"
+//   problem no longer reproduces (the touch window was not even the game's
+//   window: tw0 wn4).
 //
 // Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
@@ -347,15 +357,9 @@ static void DuoFitWindow(UIWindow *w) {
 #define DUO_SDL_BUTTONS      0x70UL          /* SDL_Mouse.buttons          */
 #define DUO_SDL_SEND_BUTTON  0x10021f740UL   /* SDL_SendMouseButton        */
 
-static unsigned long gEvCount, gBeganEv, gEndedEv, gMovedEv, gHealCount;
-// v14 touch diagnostics
-static unsigned long gSdlBegan, gSdlEnded, gPressOk;
-static int gHitKind;
-static int gMx, gMy;
+static unsigned long gHealCount;
 // v15 forwarding
 static NSMutableSet *gFwdTouches;
-static unsigned long gFwdCount;
-static BOOL gTouchIsDbg;
 
 static uintptr_t DuoSlide(void) {
     static uintptr_t slide;
@@ -375,11 +379,6 @@ static int DuoMouseButtonState(void) {
     return *(volatile int *)(s + DUO_SDL_MOUSE + DUO_SDL_BTNSTATE);
 }
 
-static int DuoMouseHasFocus(void) {
-    uintptr_t s = DuoSlide();
-    if (!s) return -1;
-    return *(volatile void **)(s + DUO_SDL_MOUSE + DUO_SDL_FOCUS) != NULL ? 1 : 0;
-}
 
 // Emit the missing mouse-up through SDL itself (so the game sees the release)
 // and make sure SDL's buttonstate can no longer stay down.
@@ -403,34 +402,6 @@ static void DuoForceMouseUp(void) {
 // iOS 27 when the view's isa is the runtime-allocated pinned subclass. The
 // stored pointer is never dereferenced and never retained - only compared by
 // value against the live touches of the current event.
-static int DuoMouseX(void) {
-    uintptr_t s = DuoSlide();
-    return s ? *(volatile int *)(s + DUO_SDL_MOUSE + 0x48) : -9999;
-}
-static int DuoMouseY(void) {
-    uintptr_t s = DuoSlide();
-    return s ? *(volatile int *)(s + DUO_SDL_MOUSE + 0x4C) : -9999;
-}
-// 0 = no SDL mouse focus, 1 = focus is this window's SDL_Window, 2 = another one
-static int DuoFocusState(UIWindow *w) {
-    uintptr_t s = DuoSlide();
-    if (!s) return -1;
-    void *focus = *(volatile void **)(s + DUO_SDL_MOUSE + 0x40);
-    if (!focus) return 0;
-    UIViewController *vc = w.rootViewController;
-    Class c = NSClassFromString(@"SDL_uikitviewcontroller");
-    if (vc && c && [vc isKindOfClass:c]) {
-        Ivar iv = class_getInstanceVariable(c, "window");
-        if (iv) {
-            ptrdiff_t off = ivar_getOffset(iv);
-            void *win = NULL;
-            memcpy(&win, (uint8_t *)(__bridge void *)vc + off, sizeof win);
-            if (win && win == focus) return 1;
-        }
-    }
-    return 2;
-}
-
 static Ivar DuoFingerIvar(void) {
     static Ivar cached;
     static BOOL checked;
@@ -539,82 +510,11 @@ static void DuoHealTouch(UIView *v, UIEvent *event) {
     NSLog(@"[DuoShim] healed orphaned touch ff=%d btn=%d", ff != NULL ? 1 : 0, btn);
 }
 
-// ---- Diagnostic strip (temporary, v12) ------------------------------------------------------
-// Purely event-driven: refreshed from the touch callbacks / sendEvent: hook /
-// startup refit. No repeating timer, the label stays pinned to the first game
-// window it is attached to, and it only writes when the text or frame changed.
-static UILabel *gDbg;
-static UIWindow *gDbgWindow;
-
-static NSString *DuoOverlayText(void) {
-    UIView *sv = gDbgWindow ? DuoSDLViewForWindow(gDbgWindow) : nil;
-    void *ff = sv ? DuoStoredFinger(sv) : NULL;
-    int btn = DuoMouseButtonState();
-    int fo = gDbgWindow ? DuoFocusState(gDbgWindow) : 0;
-    char btnbuf[16];
-    if (btn < 0) snprintf(btnbuf, sizeof btnbuf, "?");
-    else snprintf(btnbuf, sizeof btnbuf, "%X", (unsigned)btn);
-    char buf[220], buf2[220];
-    snprintf(buf, sizeof buf, "v15 w%lu tb%lu te%lu pr%lu k%d fo%d st%d b%s H%lu F%lu m%d,%d",
-             gEvCount, gSdlBegan, gSdlEnded, gPressOk, gHitKind, fo,
-             ff != NULL ? 1 : 0, btnbuf, gHealCount, gFwdCount, gMx, gMy);
-    int wn = 0;
-    UIWindowScene *sc = DuoCurrentScene();
-    if (sc) for (UIWindow *x in sc.windows) wn++;
-    int hc = 0;
-    if (gDbgWindow) {
-        CGPoint ctr = CGPointMake(gDbgWindow.bounds.size.width / 2, gDbgWindow.bounds.size.height / 2);
-        UIView *hv = [gDbgWindow hitTest:ctr withEvent:nil];
-        hc = !hv ? 4 : (DuoIsSDLView(hv) ? 1 : (hv == gDbgWindow ? 2 : 3));
-    }
-    CGRect fr = sv ? sv.frame : CGRectZero;
-    CGSize bd = sv ? sv.bounds.size : CGSizeZero;
-    snprintf(buf2, sizeof buf2, "tw%d vw%d wn%d ui%d hd%d hc%d fr%.0f,%.0f,%.0f,%.0f bd%.0fx%.0f",
-             gTouchIsDbg ? 1 : 0, sv != nil, wn, sv ? (int)sv.userInteractionEnabled : -1,
-             sv ? (int)sv.hidden : -1, hc, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height,
-             bd.width, bd.height);
-    return [NSString stringWithFormat:@"%s\n%s", buf, buf2];
-}
-
-static void DuoOverlayRefresh(void) {
-    if (![NSThread isMainThread]) return;
-    UIWindow *w = gDbgWindow;
-    if (!w || w.hidden) {
-        w = nil;
-        UIWindowScene *sc = DuoCurrentScene();
-        if (sc) {
-            for (UIWindow *x in sc.windows) {
-                if (!x.hidden && x.rootViewController) { w = x; break; }
-            }
-        }
-        if (!w) return;
-        gDbgWindow = w;
-    }
-    if (!gDbg) {
-        gDbg = [[UILabel alloc] initWithFrame:CGRectZero];
-        gDbg.tag = 0xD0D1;
-        gDbg.font = [UIFont monospacedDigitSystemFontOfSize:9 weight:UIFontWeightMedium];
-        gDbg.textColor = UIColor.yellowColor;
-        gDbg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
-        gDbg.userInteractionEnabled = NO;
-        gDbg.numberOfLines = 2;
-    }
-    if (gDbg.superview != w) [w addSubview:gDbg];
-    CGFloat width = w.bounds.size.width - 8;
-    if (width > 520) width = 520;
-    if (width < 40) width = 40;
-    CGRect want = CGRectMake(4, 4, width, 30);
-    if (!CGRectEqualToRect(gDbg.frame, want)) gDbg.frame = want;
-    NSString *s = DuoOverlayText();
-    if (![gDbg.text isEqualToString:s]) gDbg.text = s;
-}
-
 // ---- Deliver touches to the SDL view when UIKit's hit-test misses it -----------------------
 // When the hit-test at the touch point does not land on (or inside) the SDL view,
 // the touch phases are delivered to the SDL view directly; the touch stays
 // forwarded for moved / ended / cancelled. Normal delivery is untouched.
 static void DuoForwardTouches(UIWindow *w, UIEvent *event) {
-    gTouchIsDbg = (w == gDbgWindow);
     if (event.type != UIEventTypeTouches) return;
     UIView *sv = DuoSDLViewForWindow(w);
     if (!sv) return;
@@ -644,7 +544,7 @@ static void DuoForwardTouches(UIWindow *w, UIEvent *event) {
             [gFwdTouches removeObject:key];
         }
     }
-    if (began.count) { gFwdCount += began.count; [sv touchesBegan:began withEvent:event]; }
+    if (began.count) [sv touchesBegan:began withEvent:event];
     if (moved.count) [sv touchesMoved:moved withEvent:event];
     if (ended.count) [sv touchesEnded:ended withEvent:event];
     if (cancelled.count) [sv touchesCancelled:cancelled withEvent:event];
@@ -657,21 +557,16 @@ static void duo_call_super_touch(UIView *self, SEL _cmd, NSSet *touches, UIEvent
 }
 
 static void duo_touch_began(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
-    gSdlBegan++;
     DuoHealTouch(self, event);
     duo_call_super_touch(self, _cmd, touches, event);
-    int btn = DuoMouseButtonState();
-    if (btn > 0 && (btn & 1)) gPressOk++;   /* SDL accepted the press */
 }
 
 static void duo_touch_ended(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
-    gSdlEnded++;
     duo_call_super_touch(self, _cmd, touches, event);
     DuoHealTouch(self, event);
 }
 
 static void duo_touch_cancelled(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
-    gSdlEnded++;
     duo_call_super_touch(self, _cmd, touches, event);
     DuoHealTouch(self, event);
 }
@@ -687,7 +582,6 @@ static void DuoRefitAll(void) {
             DuoFitWindow(w);
         }
     }
-    DuoOverlayRefresh();
 }
 
 static void DuoScheduleRefit(void) {
@@ -711,37 +605,17 @@ static void DuoScheduleRefit(void) {
 - (void)duo_sendEvent:(UIEvent *)event {
     DuoFitWindow(self);
     if (event.type == UIEventTypeTouches) {
-        gEvCount++;
-        BOOL hadBegan = NO, anyEnd = NO, anyMove = NO;
+        BOOL hadBegan = NO;
         for (UITouch *t in event.allTouches) {
-            UITouchPhase ph = t.phase;
-            if (ph == UITouchPhaseBegan) hadBegan = YES;
-            else if (ph == UITouchPhaseEnded || ph == UITouchPhaseCancelled) anyEnd = YES;
-            else if (ph == UITouchPhaseMoved) anyMove = YES;
+            if (t.phase == UITouchPhaseBegan) { hadBegan = YES; break; }
         }
-        if (hadBegan) gBeganEv++;
-        if (anyEnd) gEndedEv++;
-        if (anyMove) gMovedEv++;
         if (hadBegan) {
-            for (UITouch *t in event.allTouches) {
-                if (t.phase == UITouchPhaseBegan) {
-                    CGPoint p = [t locationInView:self];
-                    UIView *hv = [self hitTest:p withEvent:event];
-                    gHitKind = DuoIsSDLView(hv) ? 1 : (hv == self ? 2 : (hv ? 3 : 4));
-                    break;
-                }
-            }
             UIView *sv = DuoSDLViewForWindow(self);
             if (sv) DuoHealTouch(sv, event);
         }
         DuoForwardTouches(self, event);
     }
     [self duo_sendEvent:event];
-    if (event.type == UIEventTypeTouches) {
-        gMx = DuoMouseX();
-        gMy = DuoMouseY();
-        DuoOverlayRefresh();
-    }
 }
 @end
 
@@ -818,5 +692,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v15)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v16)");
 }
