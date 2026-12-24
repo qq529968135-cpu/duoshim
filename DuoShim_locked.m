@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v5 debug build)
+// DuoShim (rotate-to-fill v7 debug build)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -30,24 +30,51 @@
 //      UIKit converts touches through the view transform automatically, so
 //      touch coordinates stay aligned with the rotated picture.
 //
+// v7 changes (root cause found from the v5 debug overlay):
+//   v5 reported scene=678x466 room=678x466 design=678x466 SCALE yet the picture
+//   only filled the left ~68.7% (466/678) of the screen. That is SDL 2.0.3's GL
+//   viewport frozen at the launch-time portrait size (466x678): SDL sizes its
+//   window/view from +[UIScreen mainScreen].bounds when it is created, and it
+//   never re-issues glViewport when we later force the view to landscape.
+//   Fix: swizzle -[UIScreen bounds] to report the bounds normalized to
+//   landscape, so SDL's window, view and GL viewport are landscape from the
+//   very first frame. DuoFitView then rotates that correct landscape picture
+//   90 degrees to fill a portrait window.
+//
+// v6 changes (fixing "confused after switching inner/outer display, then
+// relaunching"):
+//   * DuoCurrentScene() now validates the cached scene against
+//     connectedScenes, so a scene replaced by a display switch is not used.
+//   * DuoFitView() first syncs the window frame to the live scene bounds and
+//     uses the live window bounds as `room`, so stale geometry captured right
+//     after a display switch / relaunch can no longer offset or crop the picture.
+//   * Re-entrancy guard (gInFit) around the whole fit pass.
+//   * Refit is also scheduled shortly after launch / activation / foreground
+//     (0.5s and 1.5s), so a late scene-geometry correction from the system is
+//     picked up automatically instead of sticking until the next relaunch.
+//   * Debug overlay shows scene / window / room / design / branch.
+//
 // Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 //   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
 //     -isysroot "$SDK" -miphoneos-version-min=16.0 \
 //     -install_name @executable_path/DuoShim.dylib \
-//     -o DuoShim.dylib DuoShim_rotfill.m \
+//     -o DuoShim.dylib DuoShim_locked.m \
 //     -framework UIKit -framework Foundation -framework CoreGraphics
 // ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <dispatch/dispatch.h>
 
 static NSHashTable<UIWindow *> *gPendingWindows;
 static UIWindowScene *gScene;
 
 static UIWindowScene *DuoCurrentScene(void) {
-    if (gScene) return gScene;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (gScene && [app.connectedScenes containsObject:gScene]) return gScene;
+    gScene = nil;
+    for (UIScene *s in app.connectedScenes) {
         if ([s isKindOfClass:UIWindowScene.class]) { gScene = (UIWindowScene *)s; break; }
     }
     return gScene;
@@ -102,6 +129,25 @@ static void DuoAttach(UIWindow *w) {
 }
 @end
 
+@interface UIScreen (DuoShimBounds)
+- (CGRect)duo_bounds;
+@end
+@implementation UIScreen (DuoShimBounds)
+// SDL 2.0.3 sizes its window/renderer from +[UIScreen mainScreen].bounds at
+// launch. If that comes back portrait (outer display held upright), SDL creates
+// a portrait GL viewport and never updates it after we force the view
+// landscape, so the picture is drawn into the left ~2/3 of the screen.
+// Report the bounds normalized to landscape so SDL's window, view and viewport
+// are all landscape from the very first frame.
+- (CGRect)duo_bounds {
+    CGRect r = [self duo_bounds];
+    if (r.size.width < r.size.height) {
+        CGFloat t = r.size.width; r.size.width = r.size.height; r.size.height = t;
+    }
+    return r;
+}
+@end
+
 // Always report landscape so SDL builds a landscape canvas regardless of the
 // scene's physical shape. DuoFitView handles the portrait-window case by
 // rotating the finished landscape picture 90 degrees.
@@ -126,16 +172,18 @@ static void DuoAttach(UIWindow *w) {
 // size it started with (the landscape "design size") and is scaled/rotated to fill whatever
 // space the window has now. UIKit converts touches through the transform automatically.
 static BOOL gFitting;
+static BOOL gInFit;
 static const void *kDesignKey = &kDesignKey;
 static UILabel *gDbg;
 static BOOL gDbgAdded;
 static void DuoDbg(NSString *s) {
     if (!gDbgAdded) {
         gDbgAdded = YES;
-        UIWindow *w = UIApplication.sharedApplication.windows.firstObject;
+        UIWindowScene *sc = DuoCurrentScene();
+        UIWindow *w = sc.windows.firstObject ?: UIApplication.sharedApplication.windows.firstObject;
         if (!w) { gDbgAdded = NO; return; }
-        gDbg = [[UILabel alloc] initWithFrame:CGRectMake(2, 2, 420, 34)];
-        gDbg.numberOfLines = 2;
+        gDbg = [[UILabel alloc] initWithFrame:CGRectMake(2, 2, 460, 44)];
+        gDbg.numberOfLines = 3;
         gDbg.font = [UIFont systemFontOfSize:10];
         gDbg.textColor = UIColor.yellowColor;
         gDbg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
@@ -147,11 +195,34 @@ static void DuoDbg(NSString *s) {
 }
 
 static void DuoFitView(UIView *v) {
+    if (gInFit) return;
     NSValue *d = objc_getAssociatedObject(v, kDesignKey);
     UIView *host = v.superview;
     if (!d || !host) return;
-    CGSize design = d.CGSizeValue, room = host.bounds.size;
-    if (design.width < 1 || design.height < 1 || room.width < 1 || room.height < 1) return;
+
+    UIWindowScene *sc = DuoCurrentScene();
+    UIWindow *win = v.window;
+    gInFit = YES;
+
+    // Make sure the window follows the live scene geometry BEFORE measuring room.
+    if (sc && win) {
+        CGRect sb = sc.coordinateSpace.bounds;
+        if (sb.size.width >= 1 && sb.size.height >= 1) {
+            CGRect wf = win.frame;
+            if (wf.origin.x != sb.origin.x || wf.origin.y != sb.origin.y ||
+                wf.size.width != sb.size.width || wf.size.height != sb.size.height) {
+                win.frame = sb;
+                [win setNeedsLayout];
+                [win layoutIfNeeded];
+            }
+        }
+    }
+
+    CGSize design = d.CGSizeValue;
+    if (design.width < design.height) { CGFloat t = design.width; design.width = design.height; design.height = t; }
+    CGSize room = host.bounds.size;
+    if (win && win.bounds.size.width >= 1 && win.bounds.size.height >= 1) room = win.bounds.size;
+    if (design.width < 1 || design.height < 1 || room.width < 1 || room.height < 1) { gInFit = NO; return; }
 
     // Inline identity / transform literals (no CoreGraphics helper symbols).
     // Decide purely from the relationship between the design (what SDL actually
@@ -180,11 +251,19 @@ static void DuoFitView(UIView *v) {
     v.center = CGPointMake(room.width / 2, room.height / 2);
     v.transform = t;
     gFitting = NO;
-    UIWindowScene *sc = DuoCurrentScene();
-    DuoDbg([NSString stringWithFormat:@"v5 scene=%.0fx%.0f room=%.0fx%.0f design=%.0fx%.0f %@",
-            sc ? sc.coordinateSpace.bounds.size.width : 0, sc ? sc.coordinateSpace.bounds.size.height : 0,
+
+    CGSize sb = sc ? sc.coordinateSpace.bounds.size : CGSizeZero;
+    CGSize scr = sc ? sc.screen.bounds.size : CGSizeZero;
+    NSString *line = [NSString stringWithFormat:@"v7 scr=%.0fx%.0f scene=%.0fx%.0f win=%.0fx%.0f room=%.0fx%.0f design=%.0fx%.0f %@",
+            scr.width, scr.height, sb.width, sb.height,
+            win ? win.bounds.size.width : 0, win ? win.bounds.size.height : 0,
             room.width, room.height, design.width, design.height,
-            designLandscape == roomLandscape ? @"SCALE" : @"ROT90"]);
+            designLandscape == roomLandscape ? @"SCALE" : @"ROT90"];
+    DuoDbg(line);
+    static NSString *lastLine;
+    if (![lastLine isEqualToString:line]) { lastLine = line; NSLog(@"[DuoShim] fit %@", line); }
+
+    gInFit = NO;
 }
 
 static void duo_pinned_setFrame(UIView *self, SEL _cmd, CGRect f) {
@@ -238,6 +317,26 @@ static void DuoFitWindow(UIWindow *w) {
     DuoFitView(v);
 }
 
+static void DuoRefitAll(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            [w setNeedsLayout];
+            [w layoutIfNeeded];
+            DuoFitWindow(w);
+        }
+    }
+}
+
+static void DuoScheduleRefit(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DuoRefitAll();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DuoRefitAll();
+    });
+}
+
 @interface UIWindow (DuoShimLayout)
 @end
 @implementation UIWindow (DuoShimLayout)
@@ -272,6 +371,7 @@ static void DuoFitWindow(UIWindow *w) {
         if (!wasHidden) [w duo_makeKeyAndVisible];
     }
     [gPendingWindows removeAllObjects];
+    DuoScheduleRefit();
 }
 // Forward scene lifecycle to the old app-delegate callbacks SDL relies on.
 - (void)forward:(SEL)sel {
@@ -284,10 +384,10 @@ static void DuoFitWindow(UIWindow *w) {
 #pragma clang diagnostic pop
     }
 }
-- (void)sceneDidBecomeActive:(UIScene *)s { [self forward:@selector(applicationDidBecomeActive:)]; }
+- (void)sceneDidBecomeActive:(UIScene *)s { [self forward:@selector(applicationDidBecomeActive:)]; DuoScheduleRefit(); }
 - (void)sceneWillResignActive:(UIScene *)s { [self forward:@selector(applicationWillResignActive:)]; }
 - (void)sceneDidEnterBackground:(UIScene *)s { [self forward:@selector(applicationDidEnterBackground:)]; }
-- (void)sceneWillEnterForeground:(UIScene *)s { [self forward:@selector(applicationWillEnterForeground:)]; }
+- (void)sceneWillEnterForeground:(UIScene *)s { [self forward:@selector(applicationWillEnterForeground:)]; DuoScheduleRefit(); }
 - (void)windowScene:(UIWindowScene *)ws didUpdateCoordinateSpace:(id<UICoordinateSpace>)prev
         interfaceOrientation:(UIInterfaceOrientation)o traitCollection:(UITraitCollection *)t {
     CGRect sb = ws.coordinateSpace.bounds;
@@ -304,6 +404,7 @@ static void DuoFitWindow(UIWindow *w) {
     if (z.width != last.width || z.height != last.height) {
         last = z; NSLog(@"[DuoShim] scene size %@ (rotate-to-fill)", NSStringFromCGSize(z));
     }
+    DuoScheduleRefit();
 }
 @end
 
@@ -318,6 +419,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIWindow.class, @selector(layoutSubviews), @selector(duo_layoutSubviews));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(mainScreen), @selector(duo_mainScreen));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
+    DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v5 debug build)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v7 debug build)");
 }
