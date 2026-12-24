@@ -1,0 +1,35 @@
+name: Build DuoShim (arm64 iOS)
+
+# Upload DuoShim_locked.m to a GitHub repo (any repo), put this file at
+# .github/workflows/build.yml, then go to Actions -> "Build DuoShim" ->
+# "Run workflow". When it finishes, download the "DuoShim.dylib" artifact.
+# Runs on GitHub's free macOS cloud runner (has Xcode's iOS SDK built in),
+# so you do NOT need your own Mac.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile DuoShim_locked.m -> DuoShim.dylib (arm64)
+        run: |
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -install_name @executable_path/DuoShim.dylib \
+            -o DuoShim.dylib DuoShim_locked.m \
+            -framework UIKit -framework Foundation
+          file DuoShim.dylib
+          lipo -info DuoShim.dylib
+          ls -la DuoShim.dylib
+
+      - name: Upload DuoShim.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuoShim
+          path: DuoShim.dylib
