@@ -1,49 +1,36 @@
-// DuoShim (locked-landscape build)
+// DuoShim (rotate-to-fill build)
 // ---------------------------------------------------------------------------
-// Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch, with
-// two targeted changes for Heroes III HD on iPhone Duo:
+// Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
-//   1. LOCK LANDSCAPE ORIENTATION at the system (UIWindowScene) level.
-//      The upstream shim lets the scene follow the device's physical
-//      orientation, so opening the game while held portrait makes SDL lay out
-//      the game in portrait, and rotating only aspect-fits the pinned design
-//      size without changing its orientation.
+// Why this build exists:
+//   Heroes III HD is a landscape-only SDL 2.0.3 game. On iPhone Duo (iOS 27),
+//   the system refuses to honour requestGeometryUpdateWithPreferences for
+//   landscape on the outer display, so the window scene's coordinateSpace is
+//   often portrait when the game is launched portrait or when folding/unfolding.
+//   Forcing statusBarOrientation alone (without rotating the presentation)
+//   desyncs SDL from the window and yields a half-cropped / scrambled picture.
 //
-//      Here we ask iOS 16+ to lock the window scene's geometry to landscape
-//      (requestGeometryUpdateWithPreferences + supportedInterfaceOrientations
-//      ForWindowScene). Once the scene's coordinateSpace is always landscape,
-//      every layer agrees:
-//        - coordinateSpace.bounds   -> landscape (e.g. 951 x 669)
-//        - statusBarOrientation     -> landscape (forced to 3 = LandscapeRight)
-//        - UIScreen.bounds (always portrait) + landscape orientation -> SDL
-//          swaps W/H and creates a landscape canvas that matches the scene
-//        - window.frame             -> landscape
-//        - pinned design size       -> landscape
-//      Rotating the device no longer changes any of these, so the picture stays
-//      landscape and does not jump or get cropped (unlike forcing only
-//      statusBarOrientation, which desyncs SDL from the window and half-crops).
+// This build makes all layers self-consistent WITHOUT relying on system
+// orientation locking:
+//   1. statusBarOrientation always reports LandscapeRight, so SDL always builds
+//      a landscape canvas and lays out the game in landscape (never portrait UI).
+//   2. The SDL view's REAL drawable size is pinned once, untouched (no W/H swap).
+//   3. DuoFitView adapts the pinned design to the CURRENT window shape:
+//        - design and room have the SAME orientation -> independent kx/ky scale,
+//          fills edge to edge (removes the ~2mm black bars on the outer display).
+//        - design and room have OPPOSITE orientations -> rotate 90 degrees
+//          clockwise + scale to fill the viewport. The full picture is shown,
+//          never a half-cropped or stretched one.
+//      UIKit converts touches through the view transform automatically, so
+//      touch coordinates stay aligned with the rotated picture.
 //
-//   2. FILL THE VIEWPORT (remove the thin black bars).
-//      Upstream uses aspect-fit: k = MIN(room.w/design.w, room.h/design.h).
-//      When the design (landscape) and the display viewport differ slightly in
-//      aspect ratio (e.g. the Duo outer screen), a ~2mm bar remains on two
-//      edges. We scale X and Y independently (kx, ky), i.e. a <=2% stretch that
-//      is imperceptible, so the picture fills the screen edge to edge.
-//
-// Build (Mac + Xcode, iOS SDK 16.0+):
+// Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 //   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
-//       -isysroot "$SDK" -miphoneos-version-min=15.0 \
-//       -o DuoShim.dylib DuoShim_locked.m \
-//       -framework UIKit -framework Foundation
-//   codesign -f -s "Apple Development: <your name>" DuoShim.dylib
-// (Then replace Payload/Heroes III HD.app/DuoShim.dylib in the 30fps IPA and
-//  re-sign the whole app with 全能签 / Xcode.)
-//
-// IMPORTANT: The orientation lock and the forced landscape statusBarOrientation
-// MUST be used together. Forcing statusBarOrientation alone (without locking the
-// scene geometry) desyncs SDL from UIKit and produces a half-cropped/garbled
-// picture. Do not apply that half-measure.
+//     -isysroot "$SDK" -miphoneos-version-min=16.0 \
+//     -install_name @executable_path/DuoShim.dylib \
+//     -o DuoShim.dylib DuoShim_rotfill.m \
+//     -framework UIKit -framework Foundation -framework CoreGraphics
 // ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -51,7 +38,6 @@
 
 static NSHashTable<UIWindow *> *gPendingWindows;
 static UIWindowScene *gScene;
-static BOOL gGeometryRequested;   // avoid spamming requestGeometryUpdate
 
 static UIWindowScene *DuoCurrentScene(void) {
     if (gScene) return gScene;
@@ -59,20 +45,6 @@ static UIWindowScene *DuoCurrentScene(void) {
         if ([s isKindOfClass:UIWindowScene.class]) { gScene = (UIWindowScene *)s; break; }
     }
     return gScene;
-}
-
-// Ask iOS to lock the scene's geometry to landscape (iOS 16+).
-static void DuoLockLandscape(UIWindowScene *ws) {
-    if (!ws) return;
-    if (@available(iOS 16.0, *)) {
-        UIWindowSceneGeometryPreferencesIOS *prefs =
-            [[UIWindowSceneGeometryPreferencesIOS alloc]
-                initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
-        [ws requestGeometryUpdateWithPreferences:prefs
-                                    errorHandler:^(NSError * _Nonnull error) {
-            NSLog(@"[DuoShim] geometry lock error: %@", error);
-        }];
-    }
 }
 
 static void DuoAttach(UIWindow *w) {
@@ -124,9 +96,9 @@ static void DuoAttach(UIWindow *w) {
 }
 @end
 
-// SDL decides landscape/portrait from the status bar orientation. Because the scene is locked
-// to landscape (see DuoLockLandscape), we always report LandscapeRight. UIScreen.bounds stays
-// portrait, so SDL swaps W/H -> landscape canvas matching the landscape coordinateSpace.
+// Always report landscape so SDL builds a landscape canvas regardless of the
+// scene's physical shape. DuoFitView handles the portrait-window case by
+// rotating the finished landscape picture 90 degrees.
 @interface UIApplication (DuoShim)
 @end
 @implementation UIApplication (DuoShim)
@@ -137,9 +109,9 @@ static void DuoAttach(UIWindow *w) {
 }
 @end
 
-// ---- Fold / unfold + viewport fill handling -----------------------------------------------
+// ---- Fold / unfold + rotate-to-fill --------------------------------------------------------
 // The game picks its resolution once at startup and cannot re-layout. So its view keeps the
-// size it started with ("design size", always landscape here) and is scaled to FILL whatever
+// size it started with (the landscape "design size") and is scaled/rotated to fill whatever
 // space the window has now. UIKit converts touches through the transform automatically.
 static BOOL gFitting;
 static const void *kDesignKey = &kDesignKey;
@@ -150,18 +122,33 @@ static void DuoFitView(UIView *v) {
     if (!d || !host) return;
     CGSize design = d.CGSizeValue, room = host.bounds.size;
     if (design.width < 1 || design.height < 1 || room.width < 1 || room.height < 1) return;
-    // Independent X/Y scale fills the viewport edge to edge (removes thin black bars).
-    // Design and room are both landscape, so kx and ky differ by only ~1-2%.
-    CGFloat kx = room.width / design.width;
-    CGFloat ky = room.height / design.height;
+
+    // Inline identity / transform literals (no CoreGraphics helper symbols).
+    // Decide purely from the relationship between the design (what SDL actually
+    // rendered) and the room (current window shape), so a portrait drawable is
+    // NEVER stretched as if it were landscape:
+    //   same orientation   -> independent X/Y scale, fills edge to edge
+    //   opposite orientation -> rotate 90 degrees clockwise, then scale to fill
+    BOOL designLandscape = design.width >= design.height;
+    BOOL roomLandscape = room.width >= room.height;
+    CGAffineTransform t;
+    if (designLandscape == roomLandscape) {
+        CGFloat kx = room.width / design.width;
+        CGFloat ky = room.height / design.height;
+        t = (CGAffineTransform){kx, 0, 0, ky, 0, 0};
+    } else {
+        // Rotate 90 degrees clockwise, then fill the viewport:
+        //   x' = -sx * y   (design height -> room width)
+        //   y' =  sy * x   (design width  -> room height)
+        CGFloat sx = room.width / design.height;
+        CGFloat sy = room.height / design.width;
+        t = (CGAffineTransform){0, sy, -sx, 0, 0, 0};
+    }
     gFitting = YES;
-    // Inline struct literals instead of CoreGraphics helper symbols: avoids
-    // depending on CGAffineTransformIdentity / CGPointZero /
-    // CGAffineTransformMakeScale being exported by a specific SDK framework.
     v.transform = (CGAffineTransform){1, 0, 0, 1, 0, 0};
     v.bounds = (CGRect){{0, 0}, design};
     v.center = CGPointMake(room.width / 2, room.height / 2);
-    v.transform = (CGAffineTransform){kx, 0, 0, ky, 0, 0};
+    v.transform = t;
     gFitting = NO;
 }
 
@@ -186,9 +173,8 @@ static void DuoPinIfNeeded(UIView *v) {
     if (![NSStringFromClass(v.class) hasPrefix:@"SDL_"]) return;
     CGSize z = v.bounds.size;
     if (z.width < 1 || z.height < 1) return;
-    // Normalize design size to landscape: if the view was briefly created portrait,
-    // swap W/H so the pinned design is always a landscape canvas.
-    if (z.width < z.height) { CGFloat t = z.width; z.width = z.height; z.height = t; }
+    // Keep SDL's REAL drawable size (do NOT swap W/H). DuoFitView decides from
+    // the design/room orientation pair whether to scale or rotate 90 degrees.
     objc_setAssociatedObject(v, kDesignKey, [NSValue valueWithCGSize:z], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     Class base = object_getClass(v);
     NSString *name = [@"DuoPinned_" stringByAppendingString:NSStringFromClass(base)];
@@ -224,18 +210,11 @@ static void DuoFitWindow(UIWindow *w) {
 @interface DuoSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
 @implementation DuoSceneDelegate
-// Tell iOS this scene only supports landscape (iOS 16+).
-- (UIInterfaceOrientationMask)windowScene:(UIWindowScene *)windowScene
-    supportedInterfaceOrientationsForWindowScene:(UITraitCollection *)traitCollection
-    API_AVAILABLE(ios(16.0)) {
-    return UIInterfaceOrientationMaskLandscape;
-}
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)opts {
     if (![scene isKindOfClass:UIWindowScene.class]) return;
     gScene = (UIWindowScene *)scene;
     NSLog(@"[DuoShim] scene connected bounds=%@ screen=%@ scale=%.1f", NSStringFromCGRect(gScene.coordinateSpace.bounds),
           NSStringFromCGRect(gScene.screen.bounds), gScene.screen.scale);
-    DuoLockLandscape(gScene);
     for (UIWindow *w in gPendingWindows.allObjects) {
         BOOL wasHidden = w.hidden;
         DuoAttach(w);
@@ -260,16 +239,6 @@ static void DuoFitWindow(UIWindow *w) {
 - (void)sceneWillEnterForeground:(UIScene *)s { [self forward:@selector(applicationWillEnterForeground:)]; }
 - (void)windowScene:(UIWindowScene *)ws didUpdateCoordinateSpace:(id<UICoordinateSpace>)prev
         interfaceOrientation:(UIInterfaceOrientation)o traitCollection:(UITraitCollection *)t {
-    CGSize z = ws.coordinateSpace.bounds.size;
-    // If the system ever hands us a portrait geometry (e.g. right after fold/unfold or rotation),
-    // re-request landscape so the scene snaps back and all layers stay in sync.
-    if (z.width < z.height) {
-        NSLog(@"[DuoShim] got portrait bounds %@, re-locking landscape", NSStringFromCGSize(z));
-        DuoLockLandscape(ws);
-    } else if (!gGeometryRequested) {
-        gGeometryRequested = YES;
-        DuoLockLandscape(ws);
-    }
     CGRect sb = ws.coordinateSpace.bounds;
     for (UIWindow *w in ws.windows) {
         CGRect wf = w.frame;
@@ -280,8 +249,9 @@ static void DuoFitWindow(UIWindow *w) {
         DuoFitWindow(w);
     }
     static CGSize last;
+    CGSize z = sb.size;
     if (z.width != last.width || z.height != last.height) {
-        last = z; NSLog(@"[DuoShim] scene size %@", NSStringFromCGSize(z));
+        last = z; NSLog(@"[DuoShim] scene size %@ (rotate-to-fill)", NSStringFromCGSize(z));
     }
 }
 @end
@@ -298,5 +268,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(mainScreen), @selector(duo_mainScreen));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (locked-landscape build)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill build)");
 }
