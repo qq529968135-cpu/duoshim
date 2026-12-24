@@ -15,10 +15,10 @@ jobs:
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           echo "SDK=$SDK"
           xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
-            -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" -miphoneos-version-min=16.0 \
             -install_name @executable_path/DuoShim.dylib \
             -o DuoShim.dylib DuoShim_locked.m \
-            -framework UIKit -framework Foundation
+            -framework UIKit -framework Foundation -framework CoreGraphics
           file DuoShim.dylib
           lipo -info DuoShim.dylib
           ls -la DuoShim.dylib
