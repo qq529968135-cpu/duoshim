@@ -1,10 +1,19 @@
 name: Build DuoShim (arm64 iOS)
 
+# Upload DuoShim_locked.m to a GitHub repo (any repo), put this file at
+# .github/workflows/build.yml, then go to Actions -> "Build DuoShim" ->
+# "Run workflow". When it finishes, download the "DuoShim.dylib" artifact.
+# Runs on GitHub's free macOS cloud runner (has Xcode's iOS SDK built in),
+# so you do NOT need your own Mac.
+
 on:
   workflow_dispatch:
 
 jobs:
   build:
+    # Intel-hosted macOS runner has much shorter queue times than macos-latest
+    # (arm64), which frequently hits capacity errors. Xcode's clang on Intel
+    # macOS cross-compiles -arch arm64 iOS dylibs natively via the iOS SDK.
     runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
