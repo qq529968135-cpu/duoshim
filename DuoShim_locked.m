@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v3 build)
+// DuoShim (rotate-to-fill v4 build)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -12,15 +12,15 @@
 //
 // This build makes all layers self-consistent WITHOUT relying on system
 // orientation locking:
-//   1. statusBarOrientation follows the scene's REAL shape (landscape iff the
-//      scene bounds are wider than tall). Hard-coding landscape here made SDL
-//      build a landscape canvas inside a portrait window -> stretched picture,
-//      so it MUST be dynamic. In addition the scene delegate answers
+//   1. statusBarOrientation always reports LandscapeRight, and the SDL view's
+//      bounds are normalized to a landscape design size, so SDL always renders a
+//      landscape canvas with drawable == viewport (no stretching). In addition
+//      the scene delegate answers
 //      windowScene:supportedInterfaceOrientationsForWindowScene: with Landscape,
 //      asking the system (scene level, iOS 27 / iPhone Duo) to keep the outer
 //      display landscape; the inner display may still rotate natively and is
 //      handled by step 3.
-//   2. The SDL view's REAL drawable size is pinned once, untouched (no W/H swap).
+//   2. The SDL view's design size is pinned once and normalized to landscape.
 //   3. DuoFitView adapts the pinned design to the CURRENT window shape:
 //        - design and room have the SAME orientation -> independent kx/ky scale,
 //          fills edge to edge (removes the ~2mm black bars on the outer display).
@@ -108,17 +108,16 @@ static void DuoAttach(UIWindow *w) {
 @interface UIApplication (DuoShim)
 @end
 @implementation UIApplication (DuoShim)
-// IMPORTANT: must follow the scene's REAL shape. Hard-coding landscape here makes
-// SDL build a landscape canvas (it trusts statusBarOrientation for W/H) while the
-// window is still portrait -> the picture gets stretched vertically on launch.
-// Dynamic answer keeps SDL's canvas dimensions equal to the real window, so the
-// game never stretches; DuoFitView (below) then scales / rotates it to fill.
+// Always landscape: this makes SDL use a landscape logical viewport. The outer
+// display still hands us a portrait window when the phone is held upright, so we
+// also force the SDL view's bounds to a landscape design size (see DuoPinIfNeeded)
+// making drawable == viewport, and DuoFitView then rotates that correct landscape
+// picture 90 degrees to fill the portrait window. (A dynamically-true-to-the-window
+// answer made SDL render a portrait canvas -> vertically stretched picture.)
 - (UIInterfaceOrientation)duo_statusBarOrientation {
     UIWindowScene *s = DuoCurrentScene();
     if (!s) return [self duo_statusBarOrientation];
-    CGSize z = s.coordinateSpace.bounds.size;
-    return z.width >= z.height ? UIInterfaceOrientationLandscapeRight
-                               : UIInterfaceOrientationPortrait;
+    return UIInterfaceOrientationLandscapeRight;
 }
 @end
 
@@ -186,8 +185,13 @@ static void DuoPinIfNeeded(UIView *v) {
     if (![NSStringFromClass(v.class) hasPrefix:@"SDL_"]) return;
     CGSize z = v.bounds.size;
     if (z.width < 1 || z.height < 1) return;
-    // Keep SDL's REAL drawable size (do NOT swap W/H). DuoFitView decides from
-    // the design/room orientation pair whether to scale or rotate 90 degrees.
+    // Normalize the design size to landscape (swap W/H if SDL created a portrait
+    // one, e.g. when the outer display was launched upright). SDL's logical
+    // viewport is landscape (statusBarOrientation is always LandscapeRight), so
+    // forcing the view bounds to a landscape size makes drawable == viewport and
+    // the game renders undistorted. DuoFitView then rotates 90 degrees when the
+    // window itself is portrait.
+    if (z.width < z.height) { CGFloat t = z.width; z.width = z.height; z.height = t; }
     objc_setAssociatedObject(v, kDesignKey, [NSValue valueWithCGSize:z], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     Class base = object_getClass(v);
     NSString *name = [@"DuoPinned_" stringByAppendingString:NSStringFromClass(base)];
@@ -289,5 +293,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(mainScreen), @selector(duo_mainScreen));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v3 build)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v4 build)");
 }
