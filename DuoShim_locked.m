@@ -155,10 +155,13 @@ static void DuoFitView(UIView *v) {
     CGFloat kx = room.width / design.width;
     CGFloat ky = room.height / design.height;
     gFitting = YES;
-    v.transform = CGAffineTransformIdentity;
-    v.bounds = (CGRect){CGPointZero, design};
+    // Inline struct literals instead of CoreGraphics helper symbols: avoids
+    // depending on CGAffineTransformIdentity / CGPointZero /
+    // CGAffineTransformMakeScale being exported by a specific SDK framework.
+    v.transform = (CGAffineTransform){1, 0, 0, 1, 0, 0};
+    v.bounds = (CGRect){{0, 0}, design};
     v.center = CGPointMake(room.width / 2, room.height / 2);
-    v.transform = CGAffineTransformMakeScale(kx, ky);
+    v.transform = (CGAffineTransform){kx, 0, 0, ky, 0, 0};
     gFitting = NO;
 }
 
@@ -267,13 +270,19 @@ static void DuoFitWindow(UIWindow *w) {
         gGeometryRequested = YES;
         DuoLockLandscape(ws);
     }
+    CGRect sb = ws.coordinateSpace.bounds;
     for (UIWindow *w in ws.windows) {
-        if (!CGRectEqualToRect(w.frame, ws.coordinateSpace.bounds)) w.frame = ws.coordinateSpace.bounds;
+        CGRect wf = w.frame;
+        if (wf.origin.x != sb.origin.x || wf.origin.y != sb.origin.y ||
+            wf.size.width != sb.size.width || wf.size.height != sb.size.height)
+            w.frame = sb;
         [w setNeedsLayout]; [w layoutIfNeeded];
         DuoFitWindow(w);
     }
     static CGSize last;
-    if (!CGSizeEqualToSize(z, last)) { last = z; NSLog(@"[DuoShim] scene size %@", NSStringFromCGSize(z)); }
+    if (z.width != last.width || z.height != last.height) {
+        last = z; NSLog(@"[DuoShim] scene size %@", NSStringFromCGSize(z));
+    }
 }
 @end
 
