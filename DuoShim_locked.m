@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v11, diagnostic build)
+// DuoShim (rotate-to-fill v12, diagnostic build)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -56,8 +56,26 @@
 //     * after touchesEnded/Cancelled: same cleanup if a stored finger survived;
 //     * before touchesBegan with no stored finger: if SDL's buttonstate is
 //       still down, release it (can never stick again).
-//   A small diagnostic strip (v11 ev.. b.. e.. m.. ff. btn. fc. H. s.) is
-//   shown at the window's top-left for this build.
+//   A small diagnostic strip (ev.. b.. e.. m.. ff. btn. fc. H. s.) is shown
+//   at the window's top-left for this build.
+//
+// v12 changes (v11 crashed a few seconds after launch, during the splash):
+//   Crash log of v11:
+//     EXC_BAD_ACCESS at 0x20
+//     _class_lookUpIvar <- object_getIvar <- DuoStoredFinger
+//       <- DuoOverlayRefresh <- __DuoShimInit_block_invoke
+//   Reading SDL_uikitview's `leftFingerDown` ivar with object_getIvar crashes
+//   in the iOS 27 runtime when the view's isa is our dynamically created
+//   pinned subclass (DuoPinned_*): _class_lookUpIvar cannot handle the ivar
+//   of a runtime-allocated subclass. v12 never calls object_getIvar /
+//   object_setIvar any more: it reads and clears the ivar slot directly at
+//   ivar_getOffset() from class_getInstanceVariable(SDL_uikitview,
+//   "leftFingerDown") (offset 16), by raw pointer copy only - the stored
+//   pointer is never dereferenced and never retained.
+//   In addition the diagnostic strip is now event-driven (no repeating
+//   NSTimer re-picking windows / rewriting frames every tick); it refreshes
+//   only from the touch callbacks, the window sendEvent: hook and the startup
+//   refit, is pinned to the first game window and only writes when changed.
 //
 // Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
@@ -356,56 +374,77 @@ static void DuoForceMouseUp(void) {
     *btn &= ~1;
 }
 
-static Ivar DuoTouchIvarForView(UIView *v) {
-    static Class cachedClass;
-    static Ivar cachedIvar;
-    Class c = object_getClass(v);
-    if (c == cachedClass && cachedIvar) return cachedIvar;
-    Ivar found = NULL;
-    for (Class k = c; k && !found; k = class_getSuperclass(k)) {
-        unsigned int n = 0;
-        Ivar *list = class_copyIvarList(k, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            const char *nm = ivar_getName(list[i]);
-            const char *ty = ivar_getTypeEncoding(list[i]);
-            if ((nm && strcmp(nm, "leftFingerDown") == 0) ||
-                (ty && ty[0] == '@' && strstr(ty, "UITouch"))) { found = list[i]; break; }
+// SDL_uikitview declares `UITouch *leftFingerDown` at offset 16 (type
+// @"UITouch"). The ivar slot is read / cleared directly with ivar_getOffset
+// and a raw pointer copy: object_getIvar crashes inside _class_lookUpIvar on
+// iOS 27 when the view's isa is the runtime-allocated pinned subclass. The
+// stored pointer is never dereferenced and never retained - only compared by
+// value against the live touches of the current event.
+static Ivar DuoFingerIvar(void) {
+    static Ivar cached;
+    static BOOL checked;
+    if (checked) return cached;
+    checked = YES;
+    Class base = NSClassFromString(@"SDL_uikitview");
+    if (base) {
+        cached = class_getInstanceVariable(base, "leftFingerDown");
+        if (!cached) {
+            unsigned int n = 0;
+            Ivar *list = class_copyIvarList(base, &n);
+            for (unsigned int i = 0; i < n; i++) {
+                const char *ty = ivar_getTypeEncoding(list[i]);
+                if (ty && ty[0] == '@' && strstr(ty, "UITouch")) { cached = list[i]; break; }
+            }
+            free(list);
         }
-        free(list);
     }
-    if (!found) {
-        Class base = NSClassFromString(@"SDL_uikitview");
-        if (base) found = class_getInstanceVariable(base, "leftFingerDown");
-    }
-    if (found) { cachedClass = c; cachedIvar = found; }
-    else { cachedClass = Nil; cachedIvar = NULL; }
-    return found;
+    return cached;
+}
+
+static BOOL DuoIsSDLView(UIView *v) {
+    Class base = NSClassFromString(@"SDL_uikitview");
+    return (base && v && [v isKindOfClass:base]) ? YES : NO;
 }
 
 static UIView *DuoSDLViewForWindow(UIWindow *w) {
     UIView *v = w.rootViewController.viewIfLoaded;
-    if (v && DuoTouchIvarForView(v)) return v;
+    if (DuoIsSDLView(v)) return v;
     NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:w];
     NSUInteger guard = 0;
     while (q.count && guard++ < 256) {
         UIView *u = q[0];
         [q removeObjectAtIndex:0];
-        if (u != w && DuoTouchIvarForView(u)) return u;
+        if (u != w && DuoIsSDLView(u)) return u;
         [q addObjectsFromArray:u.subviews];
     }
     return nil;
 }
 
-static id DuoStoredFinger(UIView *v) {
-    Ivar iv = DuoTouchIvarForView(v);
-    return iv ? object_getIvar(v, iv) : nil;
+// Raw value of SDL_uikitview.leftFingerDown, or NULL. Never dereferenced.
+static void *DuoStoredFinger(UIView *v) {
+    Ivar iv = DuoFingerIvar();
+    if (!iv || !DuoIsSDLView(v)) return NULL;
+    ptrdiff_t off = ivar_getOffset(iv);
+    if (off <= 0) return NULL;
+    void *p = NULL;
+    memcpy(&p, (uint8_t *)(__bridge void *)v + off, sizeof p);
+    return p;
+}
+
+static void DuoClearStoredFinger(UIView *v) {
+    Ivar iv = DuoFingerIvar();
+    if (!iv || !DuoIsSDLView(v)) return;
+    ptrdiff_t off = ivar_getOffset(iv);
+    if (off <= 0) return;
+    void *p = NULL;
+    memcpy((uint8_t *)(__bridge void *)v + off, &p, sizeof p);
 }
 
 // YES only when the stored finger is still genuinely held in this event.
-static BOOL DuoFingerHeldInEvent(id ff, UIEvent *event) {
+static BOOL DuoFingerHeldInEvent(void *ff, UIEvent *event) {
     if (!ff) return NO;
     for (UITouch *t in event.allTouches) {
-        if ((id)t == ff) {
+        if ((__bridge void *)t == ff) {
             UITouchPhase ph = t.phase;
             return ph == UITouchPhaseBegan || ph == UITouchPhaseMoved || ph == UITouchPhaseStationary;
         }
@@ -415,33 +454,53 @@ static BOOL DuoFingerHeldInEvent(id ff, UIEvent *event) {
 
 // Make sure SDL has neither an orphaned press nor an orphaned stored finger.
 static void DuoHealTouch(UIView *v, UIEvent *event) {
-    id ff = DuoStoredFinger(v);
+    void *ff = DuoStoredFinger(v);
     int btn = DuoMouseButtonState();
     BOOL stuck = (btn > 0) && ((btn & 1) != 0);
     if (ff && DuoFingerHeldInEvent(ff, event)) return;   /* genuine multi-touch */
     if (!ff && !stuck) return;
     if (stuck) DuoForceMouseUp();
-    if (ff) {
-        Ivar iv = DuoTouchIvarForView(v);
-        if (iv) object_setIvar(v, iv, nil);
-    }
+    if (ff) DuoClearStoredFinger(v);
     gHealCount++;
-    NSLog(@"[DuoShim] healed orphaned touch ff=%d btn=%d", ff != nil ? 1 : 0, btn);
+    NSLog(@"[DuoShim] healed orphaned touch ff=%d btn=%d", ff != NULL ? 1 : 0, btn);
 }
 
-// ---- Diagnostic strip (temporary, v11) ------------------------------------------------------
+// ---- Diagnostic strip (temporary, v12) ------------------------------------------------------
+// Purely event-driven: refreshed from the touch callbacks / sendEvent: hook /
+// startup refit. No repeating timer, the label stays pinned to the first game
+// window it is attached to, and it only writes when the text or frame changed.
 static UILabel *gDbg;
+static UIWindow *gDbgWindow;
+
+static NSString *DuoOverlayText(void) {
+    UIView *sv = gDbgWindow ? DuoSDLViewForWindow(gDbgWindow) : nil;
+    void *ff = sv ? DuoStoredFinger(sv) : NULL;
+    int btn = DuoMouseButtonState();
+    int fc = DuoMouseHasFocus();
+    char btnbuf[16];
+    if (btn < 0) snprintf(btnbuf, sizeof btnbuf, "?");
+    else snprintf(btnbuf, sizeof btnbuf, "%X", (unsigned)btn);
+    char buf[160];
+    snprintf(buf, sizeof buf, "v12 ev%lu b%lu e%lu m%lu ff%d btn%s fc%d H%lu s%d",
+             gEvCount, gBeganEv, gEndedEv, gMovedEv, ff != NULL ? 1 : 0, btnbuf, fc,
+             gHealCount, sv != nil ? 1 : 0);
+    return [NSString stringWithUTF8String:buf];
+}
 
 static void DuoOverlayRefresh(void) {
-    UIWindow *w = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if (![s isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *x in ((UIWindowScene *)s).windows) {
-            if (!x.hidden) { w = x; break; }
+    if (![NSThread isMainThread]) return;
+    UIWindow *w = gDbgWindow;
+    if (!w || w.hidden) {
+        w = nil;
+        UIWindowScene *sc = DuoCurrentScene();
+        if (sc) {
+            for (UIWindow *x in sc.windows) {
+                if (!x.hidden && x.rootViewController) { w = x; break; }
+            }
         }
-        if (w) break;
+        if (!w) return;
+        gDbgWindow = w;
     }
-    if (!w) return;
     if (!gDbg) {
         gDbg = [[UILabel alloc] initWithFrame:CGRectZero];
         gDbg.tag = 0xD0D1;
@@ -454,24 +513,13 @@ static void DuoOverlayRefresh(void) {
         gDbg.minimumScaleFactor = 0.5;
     }
     if (gDbg.superview != w) [w addSubview:gDbg];
-    CGRect b = w.bounds;
-    CGFloat width = b.size.width - 8;
+    CGFloat width = w.bounds.size.width - 8;
     if (width > 430) width = 430;
     if (width < 40) width = 40;
-    gDbg.frame = CGRectMake(4, 4, width, 14);
-    UIView *sv = DuoSDLViewForWindow(w);
-    id ff = sv ? DuoStoredFinger(sv) : nil;
-    int btn = DuoMouseButtonState();
-    int fc = DuoMouseHasFocus();
-    char btnbuf[16];
-    if (btn < 0) snprintf(btnbuf, sizeof btnbuf, "?");
-    else snprintf(btnbuf, sizeof btnbuf, "%X", (unsigned)btn);
-    char buf[160];
-    snprintf(buf, sizeof buf, "v11 ev%lu b%lu e%lu m%lu ff%d btn%s fc%d H%lu s%d",
-             gEvCount, gBeganEv, gEndedEv, gMovedEv, ff != nil ? 1 : 0, btnbuf, fc,
-             gHealCount, sv != nil ? 1 : 0);
-    gDbg.text = [NSString stringWithUTF8String:buf];
-    [w bringSubviewToFront:gDbg];
+    CGRect want = CGRectMake(4, 4, width, 14);
+    if (!CGRectEqualToRect(gDbg.frame, want)) gDbg.frame = want;
+    NSString *s = DuoOverlayText();
+    if (![gDbg.text isEqualToString:s]) gDbg.text = s;
 }
 
 // ---- SDL view touch overrides (installed on the pinned subclass) -----------------------------
@@ -483,24 +531,20 @@ static void duo_call_super_touch(UIView *self, SEL _cmd, NSSet *touches, UIEvent
 static void duo_touch_began(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
     DuoHealTouch(self, event);
     duo_call_super_touch(self, _cmd, touches, event);
-    DuoOverlayRefresh();
 }
 
 static void duo_touch_ended(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
     duo_call_super_touch(self, _cmd, touches, event);
     DuoHealTouch(self, event);
-    DuoOverlayRefresh();
 }
 
 static void duo_touch_cancelled(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
     duo_call_super_touch(self, _cmd, touches, event);
     DuoHealTouch(self, event);
-    DuoOverlayRefresh();
 }
 
 static void duo_touch_moved(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event) {
     duo_call_super_touch(self, _cmd, touches, event);
-    DuoOverlayRefresh();
 }
 
 static void DuoRefitAll(void) {
@@ -510,6 +554,7 @@ static void DuoRefitAll(void) {
             DuoFitWindow(w);
         }
     }
+    DuoOverlayRefresh();
 }
 
 static void DuoScheduleRefit(void) {
@@ -551,6 +596,7 @@ static void DuoScheduleRefit(void) {
     }
     DuoFitWindow(self);
     [self duo_sendEvent:event];
+    if (event.type == UIEventTypeTouches) DuoOverlayRefresh();
 }
 @end
 
@@ -626,9 +672,5 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v11)");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        DuoOverlayRefresh();
-        [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { DuoOverlayRefresh(); }];
-    });
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v12)");
 }
