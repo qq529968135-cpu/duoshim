@@ -1,4 +1,127 @@
-coneos clang -arch arm64 -dynamiclib -fobjc-arc \
+// DuoShim (rotate-to-fill v16, release build - no diagnostics)
+// ---------------------------------------------------------------------------
+// Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
+//
+// Heroes III HD is a landscape-only SDL 2.0.3 game. On iPhone Duo (iOS 27) the
+// system refuses to rotate the outer display on request, so the window scene
+// can be portrait when the game is launched upright or after folding. This
+// build keeps every layer self-consistent without relying on system locks:
+//
+//   1. statusBarOrientation always reports LandscapeRight and
+//      -[UIScreen bounds] is normalized to landscape, so SDL builds a
+//      landscape window / view / GL viewport from the very first frame
+//      (before the UIScene even connects).
+//   2. The SDL view's design size is pinned once and normalized to landscape.
+//   3. DuoApplyFit adapts the pinned design to the current window shape:
+//        - same orientation -> independent kx/ky scale, fills edge to edge
+//          (also removes the ~2mm black bars on the outer display);
+//        - opposite orientation -> rotate 90 degrees and scale to fill.
+//      UIKit converts touches through the view transform automatically, and
+//      the game reads touches as [touch locationInView:view] normalized by the
+//      view bounds, so input stays aligned in both branches.
+//
+// v9 changes (touch sometimes unresponsive after a portrait launch, plus
+// diagnostics removed):
+//   The v8 fit pass rewrote the view's transform/bounds/center (and forced the
+//   window frame + layoutIfNeeded) on EVERY layout pass and again from 0.5s /
+//   1.5s timers, even when nothing had changed. Rewriting geometry while UIKit
+//   is tracking a touch (or right before hit-testing) can leave the tap mapped
+//   against stale geometry, so a tap was occasionally swallowed. v9:
+//     * DuoApplyFit is strictly idempotent - it only writes transform/bounds/
+//       center when the computed values actually differ from the current ones;
+//     * no forced window.frame / layoutIfNeeded inside the fit pass;
+//     * the fit is refreshed right before every UIWindow sendEvent: so touch
+//       hit-testing always sees up-to-date geometry;
+//     * the on-screen debug label / marker strings are gone.
+//
+// v10 changes (one-off dead touch when unfolding the phone during the launch
+// splash):
+//   SDL_uikitview keeps the first finger's UITouch* in an ivar and only sends
+//   mouse down/up (which the game's UI uses) while that pointer is NULL; it is
+//   cleared only in touchesEnded:/touchesCancelled:. If a touch is interrupted
+//   by a display/fold transition and UIKit never delivers the matching end to
+//   the SDL view, that pointer stays set forever and every later tap is
+//   swallowed. v10 adds a stale-touch guard in the UIWindow sendEvent: hook:
+//   if the stored UITouch* is not among the live touches of the current touch
+//   event, it is cleared, so the next tap is delivered normally.
+//
+// v11 changes (dead touch after tapping while the app opens):
+//   v10 only cleared the stored `leftFingerDown` pointer from the window's
+//   sendEvent: hook. v11 repairs SDL's input state from the SDL view's own
+//   touch callbacks and also releases SDL's internal mouse button (out through
+//   SDL_SendMouseButton, so the game receives the missing release):
+//     * before touchesBegan: if the stored finger is not genuinely held in
+//       this event, emit the missing mouse-up and clear the stored finger,
+//       so SDL_uikitview emits a clean motion + press for this tap;
+//     * after touchesEnded/Cancelled: same cleanup if a stored finger survived;
+//     * before touchesBegan with no stored finger: if SDL's buttonstate is
+//       still down, release it (can never stick again).
+//   A small diagnostic strip (ev.. b.. e.. m.. ff. btn. fc. H. s.) is shown
+//   at the window's top-left for this build.
+//
+// v12 changes (v11 crashed a few seconds after launch, during the splash):
+//   Crash log of v11:
+//     EXC_BAD_ACCESS at 0x20
+//     _class_lookUpIvar <- object_getIvar <- DuoStoredFinger
+//       <- DuoOverlayRefresh <- __DuoShimInit_block_invoke
+//   Reading SDL_uikitview's `leftFingerDown` ivar with object_getIvar crashes
+//   in the iOS 27 runtime when the view's isa is our dynamically created
+//   pinned subclass (DuoPinned_*): _class_lookUpIvar cannot handle the ivar
+//   of a runtime-allocated subclass. v12 never calls object_getIvar /
+//   object_setIvar any more: it reads and clears the ivar slot directly at
+//   ivar_getOffset() from class_getInstanceVariable(SDL_uikitview,
+//   "leftFingerDown") (offset 16), by raw pointer copy only - the stored
+//   pointer is never dereferenced and never retained.
+//   In addition the diagnostic strip is now event-driven (no repeating
+//   NSTimer re-picking windows / rewriting frames every tick); it refreshes
+//   only from the touch callbacks, the window sendEvent: hook and the startup
+//   refit, is pinned to the first game window and only writes when changed.
+//
+// v15 changes (v14 strip read: w123 tb0 te0 pr0 k2 fo1 st0 b0 H0 m0,0):
+//   The window received every touch event, but UIKit's hit-test on the window
+//   returned the window itself (k=2) and the SDL view's touchesBegan: was never
+//   called (tb=0) - so touches never reached the game, and the leftFingerDown
+//   heal could not run either (its callbacks never fired). v15 keeps UIKit's
+//   normal delivery whenever the hit-test lands on the SDL view, and otherwise
+//   delivers the touch phases to the SDL view directly from the UIWindow
+//   sendEvent: hook (DuoForwardTouches); a forwarded touch stays forwarded for
+//   its moved / ended / cancelled phases. The SDL view also gets
+//   userInteractionEnabled forced on in the fit. The strip shows a second line:
+//   tw (touch window is the strip window) vw (SDL view found) wn (# windows)
+//   ui (interaction enabled) hd (hidden) hc (hit kind at window centre)
+//   fr (SDL view frame) bd (bounds size) F (forwarded touches).
+////
+// v16 changes (release build):
+//   The on-screen diagnostic strip is removed completely (no overlay label, no
+//   counters, no hit-test on every event). v15's behaviour is unchanged:
+//   forwarding fallback for touches that miss the SDL view, touch-state repair,
+//   rotate-to-fill, constant landscape. Tested with v15: strip read
+//   "v15 w93 tb43 te44 pr43 k2 fo1 st0 b0 H0 F44" - every tap was forwarded to
+//   the SDL view (F=tb=pr=43) and the "tap right after launch kills touch"
+//   problem no longer reproduces (the touch window was not even the game's
+//   window: tw0 wn4).
+//
+// v18 changes (inner display launched while held portrait showed only part of
+// the picture; outer display, and inner display launched landscape, were fine):
+//   SDL creates its UIWindow with the swizzled landscape -[UIScreen bounds]
+//   (951x669 on the inner display) and attaches it to the live scene. When the
+//   inner display is held portrait the scene's coordinateSpace.bounds is
+//   portrait (669x951), but a window attached AFTER the scene shape has
+//   already settled never gets another -windowScene:didUpdateCoordinateSpace:
+//   callback, so its frame stayed 951x669. DuoApplyFit then measured a
+//   landscape "room" (win.bounds), skipped ROT90, and the portrait scene
+//   clipped the landscape canvas - only part of the picture was visible.
+//   (v8 used to rewrite win.frame on every fit pass, which masked this; v9
+//   removed that to make the fit idempotent for touch, exposing it again.)
+//   Fix: DuoFitWindow syncs the window frame to the live scene
+//   coordinateSpace.bounds before measuring the room, and only writes when it
+//   actually differs (so it is a one-time change, never per-layout churn);
+//   makeKeyAndVisible also runs one fit right after showing. Rotate-to-fill and
+//   every touch fix from v9-v16 are unchanged.
+//
+// Build (iOS SDK 16.0+):
+//   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+//   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
 //     -isysroot "$SDK" -miphoneos-version-min=16.0 \
 //     -install_name @executable_path/DuoShim.dylib \
 //     -o DuoShim.dylib DuoShim_locked.m \
