@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v21, diagnostics build)
+// DuoShim (rotate-to-fill v22, full-screen + rotation fix)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -184,6 +184,44 @@
 //   * diagnostics: small on-screen status strip + Documents/duoshim.log so
 //     the runtime rotation failure can be observed directly.
 //
+// v22 changes (v21 observations from the field log + screenshots):
+//   * v21 log showed the game runs a single SDL view at 951x669 and the
+//     adventure map fills it, but the menu / town / battle screens are drawn
+//     as a 1024x768 UI layer scaled to 0.9 (921.6 x 691.2) anchored top-left,
+//     clipped at the bottom - and the map frame underneath shows through on
+//     the right/bottom. Hypothesis: the game derives that UI scale from the
+//     screen/window size it was given and its resolution "step" is 0.1
+//     (669/768 = 0.871 -> 0.9; 951/1024 = 0.929 -> 0.9). If the canvas it
+//     sees is >= 1024x768 it uses scale 1.0 and every screen fills it.
+//     v22 therefore reports a 1024x768 (landscape, 4:3) UIScreen bounds to
+//     SDL instead of the raw 951x669; the SDL view is created 1024x768 and
+//     DuoApplyFit stretches it to the real 951x669 room (non-uniform kx/ky,
+//     as v20 already did for other sizes). Overridable at runtime with
+//     Documents/duo.cfg line "canvas=auto" or "canvas=WxH" (relaunch).
+//   * rotation crash of geometry: v21 blindly copied scene.coordinateSpace
+//     bounds into the window frame and measured the fit against the live
+//     superview bounds. During a display rotation the scene briefly reports
+//     a transient rect (v21 screenshot matches room = {0,198,951,471}), the
+//     window was resized to it, the picture got squashed/shifted and touches
+//     outside that rect never reached the window again (dead touch).
+//     v22 validates scene bounds against the real (unswizzled) UIScreen size
+//     (must be exactly the live screen, or the live screen rotated 90 deg,
+//     origin 0,0); anything else is logged and ignored. Fits use the
+//     validated scene rect, never raw superview bounds. A 1 s watchdog
+//     refits, re-attaches the window to the live scene and keeps it key.
+//   * lost touch-up: after the last finger of an event is lifted, if SDL
+//     still holds a finger / mouse button after the event was processed, the
+//     state is healed on the next runloop turn (only if no new touch event
+//     arrived in between), so a cancelled/undelivered end can no longer glue
+//     the input shut.
+//   * HUD was invisible: DuoUpdateHud used DuoSDLViewForWindow() (which falls
+//     back to OTHER windows of the scene), so it picked the first window of
+//     the scene (not the game window). It now resolves the window by the SDL
+//     view's own window, adds the label there, keeps it on top and refreshes
+//     it from the watchdog too.
+//   * the log is opened in append mode with a per-launch header, so a
+//     relaunch no longer wipes the previous session.
+//
 // Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 //   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
@@ -200,6 +238,7 @@
 #import <stdio.h>
 #import <stdarg.h>
 #import <mach-o/dyld.h>
+#import <math.h>
 
 static void duo_touch_began(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event);
 static void duo_touch_ended(UIView *self, SEL _cmd, NSSet *touches, UIEvent *event);
@@ -221,6 +260,11 @@ static unsigned long gTouchEvents, gTouchBegans, gFwdCount, gHealTotal, gFitCoun
 static int gLastHit;          /* 0 none, 1 SDL view, 2 window/other, 3 forwarded */
 static int gFfFlag, gBtnState;
 static NSString *gHudLastText;
+static int gCanvasW, gCanvasH;        /* v22: canvas reported to SDL; 0 = real bounds */
+static BOOL gCfgLoaded;
+static unsigned long gTouchEventSeq;  /* v22: bumped for every touch event */
+static BOOL gInHud;                   /* v22: reentrancy guard for DuoUpdateHud */
+static long gLastLoggedOrientation;
 
 static void DuoLog(NSString *fmt, ...) {
     va_list ap;
@@ -232,7 +276,7 @@ static void DuoLog(NSString *fmt, ...) {
         NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         if (dirs.count) {
             gLogPath = [dirs[0] stringByAppendingPathComponent:@"duoshim.log"];
-            gLog = fopen(gLogPath.fileSystemRepresentation, "w");
+            gLog = fopen(gLogPath.fileSystemRepresentation, "a");
         }
     }
     if (gLog) {
@@ -245,6 +289,37 @@ static void DuoLog(NSString *fmt, ...) {
 static UIView *DuoSDLViewForWindow(UIWindow *w);
 static void DuoRefitAll(void);
 static void DuoUpdateHud(void);
+
+// v22: runtime override file Documents/duo.cfg (optional):
+//   canvas=auto        use the real screen bounds for SDL (951x669)
+//   canvas=1024x768    report this 4:3 canvas to SDL instead (default)
+static void DuoLoadConfig(void) {
+    if (gCfgLoaded) return;
+    gCfgLoaded = YES;
+    gCanvasW = 1024;
+    gCanvasH = 768;
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!dirs.count) return;
+    NSString *p = [dirs[0] stringByAppendingPathComponent:@"duo.cfg"];
+    NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    if (txt.length == 0) return;
+    NSCharacterSet *nl = [NSCharacterSet newlineCharacterSet];
+    for (NSString *raw in [txt componentsSeparatedByCharactersInSet:nl]) {
+        NSString *l = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![l hasPrefix:@"canvas="]) continue;
+        NSString *v = [l substringFromIndex:7];
+        if ([v isEqualToString:@"auto"]) {
+            gCanvasW = 0;
+            gCanvasH = 0;
+        } else {
+            NSArray<NSString *> *wh = [v componentsSeparatedByString:@"x"];
+            if (wh.count == 2) {
+                int w = [wh[0] intValue], h = [wh[1] intValue];
+                if (w >= 320 && h >= 240) { gCanvasW = w; gCanvasH = h; }
+            }
+        }
+    }
+}
 
 static UIWindowScene *DuoCurrentScene(void) {
     UIApplication *app = UIApplication.sharedApplication;
@@ -379,6 +454,11 @@ static void DuoAttach(UIWindow *w) {
     if (r.size.width < r.size.height) {
         CGFloat t = r.size.width; r.size.width = r.size.height; r.size.height = t;
     }
+    // v22: report the 1024x768 UI canvas instead of the raw 951x669 bounds
+    // (see header). r above is always the real, unmodified screen bounds.
+    if (gCanvasW >= 1 && gCanvasH >= 1) {
+        return CGRectMake(0, 0, gCanvasW, gCanvasH);
+    }
     return r;
 }
 // v19: SDL also reads -[UIScreen applicationFrame] (SetupWindowData /
@@ -411,6 +491,44 @@ static void DuoAttach(UIWindow *w) {
 }
 @end
 
+// v22: the real (unswizzled) screen size, landscape-normalized. After the
+// swizzle above, selector -duo_bounds holds the ORIGINAL -[UIScreen bounds]
+// implementation, so calling it returns the true display bounds regardless of
+// the canvas override.
+static CGSize DuoRealScreenSize(void) {
+    UIWindowScene *sc = DuoCurrentScene();
+    UIScreen *scr = sc ? sc.screen : UIScreen.mainScreen;
+    if (!scr) return CGSizeZero;
+    CGRect r = [scr duo_bounds];
+    if (r.size.width < r.size.height) { CGFloat t = r.size.width; r.size.width = r.size.height; r.size.height = t; }
+    return r.size;
+}
+
+// A scene coordinate space is only trusted when it is exactly the live screen
+// (either orientation, origin 0,0). During a display rotation the system can
+// report transient rects (e.g. {0,198,951,471}); those must never reach the
+// window frame or the fit math.
+static BOOL DuoValidSceneRect(CGRect r) {
+    if (r.size.width < 1 || r.size.height < 1) return NO;
+    if (r.origin.x != 0 || r.origin.y != 0) return NO;
+    CGSize real = DuoRealScreenSize();
+    if (real.width < 1 || real.height < 1) return YES;
+    const CGFloat e = 2.0;
+    BOOL same = fabs(r.size.width - real.width) <= e && fabs(r.size.height - real.height) <= e;
+    BOOL swapped = fabs(r.size.width - real.height) <= e && fabs(r.size.height - real.width) <= e;
+    return same || swapped;
+}
+
+// Validated room rect of the current scene; CGRectZero when the scene is
+// missing or reports a transient shape.
+static CGRect DuoSceneRoom(void) {
+    UIWindowScene *sc = DuoCurrentScene();
+    if (!sc) return CGRectZero;
+    CGRect sb = sc.coordinateSpace.bounds;
+    if (!DuoValidSceneRect(sb)) return CGRectZero;
+    return sb;
+}
+
 // ---- Fold / unfold + rotate-to-fill --------------------------------------------------------
 // The game picks its resolution once at startup and cannot re-layout. So its view keeps the
 // size it started with (the landscape "design size") and is scaled/rotated to fill whatever
@@ -428,9 +546,23 @@ static void DuoApplyFit(UIView *v) {
     if (!v.userInteractionEnabled) v.userInteractionEnabled = YES;
 
     CGSize design = d.CGSizeValue;
-    // v21: measure the room from the actual superview (normally the window).
+    // v22: measure the room from the validated scene rect; fall back to the
+    // superview only when there is no scene yet. If a scene exists but reports
+    // a transient rect (display rotation in flight), keep the current
+    // geometry until the real rect arrives.
     UIView *parent = v.superview;
-    CGSize room = parent.bounds.size;
+    CGRect sceneRoom = DuoSceneRoom();
+    CGSize room;
+    CGPoint c;
+    if (sceneRoom.size.width >= 1 && sceneRoom.size.height >= 1) {
+        room = sceneRoom.size;
+        c = CGPointMake(CGRectGetMidX(sceneRoom), CGRectGetMidY(sceneRoom));
+    } else if (DuoCurrentScene() != nil) {
+        return;
+    } else {
+        room = parent.bounds.size;
+        c = CGPointMake(CGRectGetMidX(parent.bounds), CGRectGetMidY(parent.bounds));
+    }
     if (design.width < 1 || design.height < 1 || room.width < 1 || room.height < 1) return;
 
     // Decide purely from the relationship between the design (what SDL actually
@@ -451,7 +583,7 @@ static void DuoApplyFit(UIView *v) {
         CGFloat sy = room.height / design.width;
         t = (CGAffineTransform){ 0, sy, -sx, 0, 0, 0 };
     }
-    CGPoint c = CGPointMake(CGRectGetMidX(parent.bounds), CGRectGetMidY(parent.bounds));
+    // (v22: centre c is computed above from the validated room)
 
     // Idempotent: only touch the view when something actually changed, so we
     // never rewrite geometry while UIKit is tracking / hit-testing a touch.
@@ -471,12 +603,12 @@ static void DuoApplyFit(UIView *v) {
         gInFit = NO;
         gFitCount++;
         UIWindowScene *sc = DuoCurrentScene();
-        DuoLog(@"fit #%lu room=%.0fx%.0f design=%.0fx%.0f %@ | scene=%@ o=%ld win=%@",
+        DuoLog(@"fit #%lu room=%.0fx%.0f design=%.0fx%.0f %@ | scene=%@ o=%ld win=%@ sup=%@",
                gFitCount, room.width, room.height, design.width, design.height,
                designLandscape == roomLandscape ? @"SCALE" : @"ROT90",
                sc ? NSStringFromCGRect(sc.coordinateSpace.bounds) : @"nil",
                sc ? (long)sc.interfaceOrientation : 0L,
-               NSStringFromCGRect(win.frame));
+               NSStringFromCGRect(win.frame), NSStringFromCGRect(parent.bounds));
     }
 }
 
@@ -572,6 +704,7 @@ static void DuoEnsureScene(UIWindow *w) {
            cur ? NSStringFromClass(cur.class) : @"nil");
 }
 
+static BOOL gWarnedBadScene;
 static void DuoSyncWindowToScene(UIWindow *w) {
     DuoEnsureScene(w);
     UIWindowScene *sc = nil;
@@ -579,7 +712,18 @@ static void DuoSyncWindowToScene(UIWindow *w) {
     else sc = DuoCurrentScene();
     if (!sc) return;
     CGRect sb = sc.coordinateSpace.bounds;
-    if (sb.size.width < 1 || sb.size.height < 1) return;
+    if (!DuoValidSceneRect(sb)) {
+        // v22: transient / bogus scene rect during a display rotation - never
+        // copy it into the window (that used to squash the picture and kill
+        // touch delivery outside the shrunken rect).
+        if (!gWarnedBadScene) {
+            gWarnedBadScene = YES;
+            DuoLog(@"ignored transient scene rect %@ (real=%.0fx%.0f)", NSStringFromCGRect(sb),
+                   DuoRealScreenSize().width, DuoRealScreenSize().height);
+        }
+        return;
+    }
+    gWarnedBadScene = NO;
     CGRect wf = w.frame;
     if (wf.origin.x == sb.origin.x && wf.origin.y == sb.origin.y &&
         wf.size.width == sb.size.width && wf.size.height == sb.size.height) return;
@@ -780,6 +924,29 @@ static void DuoHealTouch(UIView *v, UIEvent *event) {
     DuoLog(@"healed orphaned touch ff=%d btn=%d", ff != NULL ? 1 : 0, btn);
 }
 
+// v22: after the last finger of a touch event is lifted, SDL must hold neither
+// a stored finger nor a pressed mouse button. If it still does (the matching
+// end was cancelled by the system / a display rotation / never delivered),
+// release it on the next runloop turn - but only when no new touch event
+// arrived in between, so a fresh touch that already re-armed SDL is untouched.
+static void DuoHealIdle(UIView *v) {
+    if (!v) return;
+    unsigned long seq = gTouchEventSeq;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gTouchEventSeq != seq) return;
+        UIView *cur = v;
+        if (!cur || !DuoIsSDLView(cur)) return;
+        void *ff = DuoStoredFinger(cur);
+        int btn = DuoMouseButtonState();
+        BOOL stuck = (btn > 0) && ((btn & 1) != 0);
+        if (!ff && !stuck) return;
+        if (stuck) DuoForceMouseUp();
+        if (ff) DuoClearStoredFinger(cur);
+        gHealTotal++;
+        DuoLog(@"idle heal after last finger up ff=%d btn=%d", ff != NULL ? 1 : 0, btn);
+    });
+}
+
 // ---- Deliver touches to the SDL view when UIKit's hit-test misses it -----------------------
 // When the hit-test at the touch point does not land on (or inside) the SDL view,
 // the touch phases are delivered to the SDL view directly; the touch stays
@@ -794,10 +961,12 @@ static void DuoForwardTouches(UIWindow *w, UIEvent *event) {
         return;
     }
     NSMutableSet *began = nil, *moved = nil, *ended = nil, *cancelled = nil;
+    BOOL anyDown = NO;
     for (UITouch *t in event.allTouches) {
         NSValue *key = [NSValue valueWithPointer:(__bridge void *)t];
         BOOL fwd = [gFwdTouches containsObject:key];
         UITouchPhase ph = t.phase;
+        if (ph != UITouchPhaseEnded && ph != UITouchPhaseCancelled) anyDown = YES;
         if (ph == UITouchPhaseBegan) {
             CGPoint p = [t locationInView:w];
             UIView *hv = [w hitTest:p withEvent:event];
@@ -837,6 +1006,7 @@ static void DuoForwardTouches(UIWindow *w, UIEvent *event) {
     if (moved.count) [sv touchesMoved:moved withEvent:event];
     if (ended.count) [sv touchesEnded:ended withEvent:event];
     if (cancelled.count) [sv touchesCancelled:cancelled withEvent:event];
+    if (!anyDown) DuoHealIdle(sv);
 }
 
 // ---- SDL view touch overrides (installed on the pinned subclass) -----------------------------
@@ -893,18 +1063,19 @@ static NSString *DuoGeomString(void) {
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *x in ((UIWindowScene *)s).windows) {
-            if (DuoSDLViewForWindow(x)) { w = x; break; }
+            if (DuoSDLViewInTree(x)) { w = x; break; }
         }
         if (w) break;
     }
     if (!w && sc) w = sc.windows.firstObject;
-    if (w) v = DuoSDLViewForWindow(w);
+    if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v21 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v22 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
-                          w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0];
+                          w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
+                          gCanvasW, gCanvasH];
     if (v) {
         NSValue *d = objc_getAssociatedObject(v, kDesignKey);
         CGSize dz = d ? d.CGSizeValue : CGSizeZero;
@@ -921,6 +1092,8 @@ static NSString *DuoGeomString(void) {
 }
 
 static void DuoUpdateHud(void) {
+    if (gInHud) return;
+    gInHud = YES;
     if (!gHud) {
         gHud = [[UILabel alloc] initWithFrame:CGRectZero];
         gHud.font = [UIFont monospacedDigitSystemFontOfSize:8 weight:UIFontWeightMedium];
@@ -932,20 +1105,28 @@ static void DuoUpdateHud(void) {
         gHud.minimumScaleFactor = 0.7;
         gHud.userInteractionEnabled = NO;
     }
+    // v22: resolve the window that REALLY contains the SDL view (own tree
+    // only); the old code used DuoSDLViewForWindow() which falls back to other
+    // windows of the scene, so it regularly picked a non-game window and the
+    // label was never on screen.
     UIWindow *w = nil;
+    UIView *sv = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
         if (![s isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *x in ((UIWindowScene *)s).windows) {
-            if (DuoSDLViewForWindow(x)) { w = x; break; }
+            UIView *cand = DuoSDLViewInTree(x);
+            if (cand && (!w || x.isKeyWindow)) { w = x; sv = cand; }
         }
-        if (w) break;
     }
-    if (!w || !w.rootViewController) return;
+    if (!w || !sv) { gInHud = NO; return; }
     if (gHud.superview != w) {
         [w addSubview:gHud];
-        gHud.frame = CGRectMake(4, 4, MIN(560, w.bounds.size.width - 8), 32);
-        DuoLog(@"HUD added to window %@", NSStringFromClass(w.class));
+        DuoLog(@"HUD added to window %@ frame=%@", NSStringFromClass(w.class), NSStringFromCGRect(w.frame));
     }
+    if (gHud.hidden) gHud.hidden = NO;
+    if (w.subviews.lastObject != gHud) [w bringSubviewToFront:gHud];
+    CGRect hf = CGRectMake(4, 4, MIN(600, w.bounds.size.width - 8), 34);
+    if (!CGRectEqualToRect(gHud.frame, hf)) gHud.frame = hf;
     NSString *txt = [NSString stringWithFormat:@"%@\nx%lu b%lu k%d f%lu hl%lu ff%d bt%d u%lu p%lu",
                      DuoGeomString(), gTouchEvents, gTouchBegans, gLastHit, gFwdCount,
                      gHealTotal, gFfFlag, gBtnState, gCoordCount, gFitCount];
@@ -953,6 +1134,7 @@ static void DuoUpdateHud(void) {
         gHudLastText = txt;
         gHud.text = txt;
     }
+    gInHud = NO;
 }
 
 @interface UIWindow (DuoShimLayout)
@@ -968,6 +1150,7 @@ static void DuoUpdateHud(void) {
     DuoFitWindow(self);
     if (event.type == UIEventTypeTouches) {
         gTouchEvents++;
+        gTouchEventSeq++;
         UIView *svAll = DuoSDLViewForWindow(self);
         if (svAll) {
             gFfFlag = DuoFingerIvar() && DuoStoredFinger(svAll) ? 1 : 0;
@@ -1059,21 +1242,19 @@ static void DuoUpdateHud(void) {
         interfaceOrientation:(UIInterfaceOrientation)o traitCollection:(UITraitCollection *)t {
     gCoordCount++;
     CGRect sb = ws.coordinateSpace.bounds;
-    DuoLog(@"coordspace #%lu prev=%@ now=%@ o=%ld windows=%lu", gCoordCount,
+    CGSize real = DuoRealScreenSize();
+    BOOL ok = DuoValidSceneRect(sb);
+    DuoLog(@"coordspace #%lu prev=%@ now=%@ o=%ld real=%.0fx%.0f valid=%d windows=%lu", gCoordCount,
            prev ? NSStringFromCGRect(prev.bounds) : @"nil", NSStringFromCGRect(sb), (long)o,
-           (unsigned long)ws.windows.count);
-    if (sb.size.width >= 1 && sb.size.height >= 1) {
+           real.width, real.height, ok ? 1 : 0, (unsigned long)ws.windows.count);
+    gLastLoggedOrientation = (long)o;
+    if (ok) {
         for (UIWindow *w in ws.windows) {
-            CGRect wf = w.frame;
-            if (wf.origin.x != sb.origin.x || wf.origin.y != sb.origin.y ||
-                wf.size.width != sb.size.width || wf.size.height != sb.size.height) {
-                DuoLog(@"coordspace: window frame %@ -> %@", NSStringFromCGRect(wf), NSStringFromCGRect(sb));
-                w.frame = sb;
-            }
+            // v22: only use the validated rect; DuoFitWindow re-syncs + refits.
             DuoFitWindow(w);
         }
     }
-    // v21: UIKit may still be finishing its own layout/animation when this
+    // v21/v22: UIKit may still be finishing its own layout/animation when this
     // callback fires; refit again on the next runloop turn and shortly after,
     // so the last geometry write always reflects the final room.
     dispatch_async(dispatch_get_main_queue(), ^{ DuoRefitAll(); });
@@ -1109,10 +1290,43 @@ static void duo_glview_layoutSubviews(UIView *self, SEL _cmd) {
     objc_setAssociatedObject(self, kDrawableKey, [NSValue valueWithCGSize:now], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// v22: once per second: refit against the validated room, keep the game
+// window attached to the live scene and key, refresh the HUD. Self-heals any
+// state that a cancelled/undelivered rotation callback left behind.
+static void DuoTick(void) {
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
+    UIWindowScene *sc = DuoCurrentScene();
+    if (sc && (long)sc.interfaceOrientation != gLastLoggedOrientation) {
+        gLastLoggedOrientation = (long)sc.interfaceOrientation;
+        DuoLog(@"tick: interfaceOrientation -> %ld (scene=%@ real=%.0fx%.0f)",
+               gLastLoggedOrientation, NSStringFromCGRect(sc.coordinateSpace.bounds),
+               DuoRealScreenSize().width, DuoRealScreenSize().height);
+    }
+    DuoRefitAll();
+    if (sc) {
+        for (UIWindow *w in sc.windows) {
+            UIView *sv = DuoSDLViewInTree(w);
+            if (!sv) continue;
+            if (w.windowScene != sc) {
+                w.windowScene = sc;
+                DuoLog(@"tick: game window re-attached to live scene");
+                DuoSyncWindowToScene(w);
+            }
+            if (!w.isHidden && !w.isKeyWindow && sc.keyWindow == nil) {
+                [w makeKeyWindow];
+                DuoLog(@"tick: game window re-keyed (no key window)");
+            }
+            DuoUpdateHud();
+            break;
+        }
+    }
+}
+
 __attribute__((constructor)) static void DuoShimInit(void) {
     gPendingWindows = [NSHashTable weakObjectsHashTable];
     gFwdTouches = [NSMutableSet set];
     gLaunchTime = CFAbsoluteTimeGetCurrent();
+    DuoLoadConfig();
     // v20: hold SDL_main until the UIScene connected (so UIScreen swizzles see the scene).
     Class sdlDel = NSClassFromString(@"SDLUIKitDelegate");
     if (sdlDel) {
@@ -1149,5 +1363,13 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"loaded (rotate-to-fill v21)");
+    DuoLog(@"===== loaded (rotate-to-fill v22) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    static dispatch_source_t watchdog;
+    watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (watchdog) {
+        dispatch_source_set_timer(watchdog, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                                  (int64_t)(1.0 * NSEC_PER_SEC), (int64_t)(100 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(watchdog, ^{ DuoTick(); });
+        dispatch_resume(watchdog);
+    }
 }
