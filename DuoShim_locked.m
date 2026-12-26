@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v25 final, release build: full-screen + rotation fix)
+// DuoShim (rotate-to-fill v26 final, release build: full-screen + rotation fix)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -278,6 +278,19 @@
 //       ignored (not forwarded as out-of-bounds SDL touches).
 //   Diagnostics stay compiled out (DUO_DIAG 0, no status strip, no log).
 // ---------------------------------------------------------------------------
+// v26 (release build):
+//   Based on v25. ONLY the rotation direction for the inner display held
+//   portrait (room 669x951) is flipped to the other 90-degree direction:
+//     * v22/v24/v25 rotated the 1024x768 design 90 degrees clockwise
+//       ({0, +s, -s, 0}); on the phone held upright that showed up rotated
+//       by 180 degrees (the opposite landscape orientation).
+//     * v26 rotates it 90 degrees counter-clockwise instead
+//       ({0, -s, +s, 0}) - same uniform scale / aspect-fit (669x892, ~30 pt
+//       black bars top+bottom), only the orientation is the other direction.
+//     * Outer display (678x466) and inner display landscape (951x669) are
+//       unchanged from v25.
+//   Diagnostics stay compiled out (no status strip, no log).
+// ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -343,7 +356,7 @@ static void DuoLog(NSString *fmt, ...) {
 #endif
 
 // Release marker kept in the binary so the dylib can always be identified.
-static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v25 final (release)";
+static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v26 final (release)";
 
 static UIView *DuoSDLViewForWindow(UIWindow *w);
 static void DuoRefitAll(void);
@@ -657,11 +670,13 @@ static void DuoApplyFit(UIView *v) {
         CGFloat sy = room.height / design.width;
         t = (CGAffineTransform){ 0, sy, -sx, 0, 0, 0 };
     } else {
-        // v25: inner display held vertical (room 669x951): rotate 90 degrees
-        // but keep the aspect ratio -- uniform scale that makes the picture fit
-        // inside the room, then centred (letterboxed top/bottom, black).
+        // v26: inner display held vertical (room 669x951): rotate 90 degrees
+        // COUNTER-clockwise (the other direction; clockwise showed the picture
+        // 180 degrees flipped on the phone held upright), keep the aspect
+        // ratio -- uniform scale that makes the picture fit inside the room,
+        // then centred (letterboxed top/bottom, black).
         CGFloat s = MIN(room.width / design.height, room.height / design.width);
-        t = (CGAffineTransform){ 0, s, -s, 0, 0, 0 };
+        t = (CGAffineTransform){ 0, -s, s, 0, 0, 0 };
     }
     // (v22: centre c is computed above from the validated room)
 
@@ -1165,7 +1180,7 @@ static NSString *DuoGeomString(void) {
     if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v25 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v26 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
                           w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
@@ -1417,7 +1432,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"===== loaded (rotate-to-fill v25 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    DuoLog(@"===== loaded (rotate-to-fill v26 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
     static dispatch_source_t watchdog;
     watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (watchdog) {
