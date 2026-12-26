@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v24 final, release build: full-screen + rotation fix)
+// DuoShim (rotate-to-fill v25 final, release build: full-screen + rotation fix)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -262,6 +262,22 @@
 //     * no diagnostic string formatting on the touch hot path.
 //   To re-enable diagnostics for a debug build, set DUO_DIAG to 1 below.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// v25 (release build):
+//   Based on v24 final (same as v22 logic), only the inner-portrait geometry
+//   changes:
+//     * outer display (678x466): ALWAYS landscape, stretched to fill the
+//       outer panel (if the system ever reports it portrait as 466x678, the
+//       picture is rotated 90 deg and still fills the panel).
+//     * inner display landscape (951x669): unchanged, normal landscape
+//       stretch-fill.
+//     * inner display portrait (669x951): the picture is vertical (rotated
+//       90 deg like before) but is NOT stretched and does NOT fill the
+//       screen: ONE uniform scale (aspect fit) centred in the room => 669 x
+//       ~892 pt, ~30 pt black bars above and below. Taps on the bars are
+//       ignored (not forwarded as out-of-bounds SDL touches).
+//   Diagnostics stay compiled out (DUO_DIAG 0, no status strip, no log).
+// ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -327,7 +343,7 @@ static void DuoLog(NSString *fmt, ...) {
 #endif
 
 // Release marker kept in the binary so the dylib can always be identified.
-static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v24 final (release)";
+static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v25 final (release)";
 
 static UIView *DuoSDLViewForWindow(UIWindow *w);
 static void DuoRefitAll(void);
@@ -547,6 +563,13 @@ static CGSize DuoRealScreenSize(void) {
     return r.size;
 }
 
+// v25: is the panel currently in use the OUTER display (678x466) rather than
+// the inner one (951x669)? DuoRealScreenSize() is landscape-normalized.
+static BOOL DuoIsOuterScreen(void) {
+    CGSize real = DuoRealScreenSize();
+    return fabs(real.width - 678.0) <= 4.0 && fabs(real.height - 466.0) <= 4.0;
+}
+
 // A scene coordinate space is only trusted when it is exactly the live screen
 // (either orientation, origin 0,0). During a display rotation the system can
 // report transient rects (e.g. {0,198,951,471}); those must never reach the
@@ -612,19 +635,33 @@ static void DuoApplyFit(UIView *v) {
     // rendered) and the room (current window shape), so a portrait drawable is
     // NEVER stretched as if it were landscape:
     //   same orientation   -> independent X/Y scale, fills edge to edge
-    //   opposite orientation -> rotate 90 degrees clockwise, then scale to fill
+    //   opposite orientation -> rotate 90 degrees clockwise
+    // v25:
+    //   * outer display (678x466): ALWAYS landscape, filling the panel
+    //     (rotated 90 and filled if it is ever reported portrait 466x678).
+    //   * inner display held vertical (669x951): vertical picture, aspect fit
+    //     with ONE uniform scale, centred -> ~30pt black bars top and bottom,
+    //     no stretching, no full-screen expansion.
+    //   * inner display landscape (951x669): unchanged stretch fill.
     BOOL designLandscape = design.width >= design.height;
     BOOL roomLandscape = room.width >= room.height;
+    BOOL outer = DuoIsOuterScreen();
     CGAffineTransform t;
     if (designLandscape == roomLandscape) {
         t = (CGAffineTransform){ room.width / design.width, 0, 0, room.height / design.height, 0, 0 };
-    } else {
-        // Rotate 90 degrees clockwise, then fill the viewport:
+    } else if (outer) {
+        // Outer panel: rotate 90 degrees clockwise, then fill the viewport:
         //   x' = -sx * y   (design height -> room width)
         //   y' =  sy * x   (design width  -> room height)
         CGFloat sx = room.width / design.height;
         CGFloat sy = room.height / design.width;
         t = (CGAffineTransform){ 0, sy, -sx, 0, 0, 0 };
+    } else {
+        // v25: inner display held vertical (room 669x951): rotate 90 degrees
+        // but keep the aspect ratio -- uniform scale that makes the picture fit
+        // inside the room, then centred (letterboxed top/bottom, black).
+        CGFloat s = MIN(room.width / design.height, room.height / design.width);
+        t = (CGAffineTransform){ 0, s, -s, 0, 0, 0 };
     }
     // (v22: centre c is computed above from the validated room)
 
@@ -1020,10 +1057,23 @@ static void DuoForwardTouches(UIWindow *w, UIEvent *event) {
                 gLastHit = 1;
                 [gFwdTouches removeObject:key];
             } else {
-                fwd = YES;
-                gLastHit = (hv == w) ? 2 : 3;
-                gFwdCount++;
-                [gFwdTouches addObject:key];
+                // v25: if the point is outside the SDL view itself (e.g. the
+                // black letterbox bar above/below the vertical picture on the
+                // inner display in portrait), ignore it instead of forwarding
+                // an out-of-bounds touch to SDL.
+                CGPoint lp = [t locationInView:sv];
+                CGSize vsz = sv.bounds.size;
+                BOOL inView = (lp.x >= 0 && lp.y >= 0 && lp.x <= vsz.width && lp.y <= vsz.height);
+                if (!inView) {
+                    fwd = NO;
+                    gLastHit = 0;
+                    [gFwdTouches removeObject:key];
+                } else {
+                    fwd = YES;
+                    gLastHit = (hv == w) ? 2 : 3;
+                    gFwdCount++;
+                    [gFwdTouches addObject:key];
+                }
             }
             if (fwd) { if (!began) began = [NSMutableSet set]; [began addObject:t]; }
             DuoLog(@"touch began @%.0f,%.0f hit=%@ fwd=%d ff=%d btn=%d | scene=%@ o=%ld win=%@ vframe=%@ vb=%.0fx%.0f vc=%.0f,%.0f vT=%.2f,%.2f,%.2f,%.2f",
@@ -1115,7 +1165,7 @@ static NSString *DuoGeomString(void) {
     if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v24f S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v25 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
                           w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
@@ -1367,7 +1417,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"===== loaded (rotate-to-fill v24 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    DuoLog(@"===== loaded (rotate-to-fill v25 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
     static dispatch_source_t watchdog;
     watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (watchdog) {
