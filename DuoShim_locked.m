@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v27 final, release build: full-screen + rotation fix)
+// DuoShim (rotate-to-fill v28 final, release build: full-screen + rotation fix)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -305,6 +305,22 @@
 //     * Inner display landscape (951x669): unchanged, full-screen stretch.
 //   Diagnostics stay compiled out (no status strip, no log).
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// v28 (release build):
+//   Based on v27 (inner-portrait upright aspect-fit 669x501 stays). Fixes the
+//   inner portrait <-> landscape rotation switch:
+//     * geometry writes run inside performWithoutAnimation and are committed
+//       immediately with setNeedsLayout/layoutIfNeeded on the superview and
+//       window (gInFit guards the nested callbacks);
+//     * on a room (orientation/size) change the touch state is reset:
+//       forwarding set cleared, orphaned SDL leftFingerDown cleared, stuck
+//       mouse button released;
+//     * extra delayed refits (0.35s / 0.9s) after every coordinate-space
+//       change and scene activation, on top of the 0.5s / 1.5s ones.
+//   Display rules unchanged: inner landscape fill, inner portrait upright
+//   aspect-fit 669x501 centred (~225pt bars), outer display landscape fill.
+//   Diagnostics stay compiled out.
+// ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -370,7 +386,7 @@ static void DuoLog(NSString *fmt, ...) {
 #endif
 
 // Release marker kept in the binary so the dylib can always be identified.
-static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v27 final (release)";
+static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v28 final (release)";
 
 static UIView *DuoSDLViewForWindow(UIWindow *w);
 static void DuoRefitAll(void);
@@ -628,6 +644,7 @@ static CGRect DuoSceneRoom(void) {
 // space the window has now. UIKit converts touches through the transform automatically.
 static BOOL gFitting;
 static BOOL gInFit;
+static CGSize gLastFitRoom;   /* v28: last room actually applied by DuoApplyFit */
 static const void *kDesignKey = &kDesignKey;
 
 static void DuoApplyFit(UIView *v) {
@@ -705,12 +722,20 @@ static void DuoApplyFit(UIView *v) {
         v.transform.tx != 0 || v.transform.ty != 0) {
         gInFit = YES;
         gFitting = YES;
-        v.transform = (CGAffineTransform){ 1, 0, 0, 1, 0, 0 };
-        v.bounds = (CGRect){{0, 0}, design};
-        v.center = c;
-        v.transform = t;
-        gFitting = NO;
+        // v28: write + lay out with animations disabled so no rotation
+        // residue / snapshot of the old geometry is left behind.
+        [UIView performWithoutAnimation:^{
+            v.transform = (CGAffineTransform){ 1, 0, 0, 1, 0, 0 };
+            v.bounds = (CGRect){{0, 0}, design};
+            v.center = c;
+            v.transform = t;
+            gFitting = NO;
+            // gInFit is still YES so the nested DuoApplyFit calls are no-ops.
+            if (parent) { [parent setNeedsLayout]; [parent layoutIfNeeded]; }
+            if (win) { [win setNeedsLayout]; [win layoutIfNeeded]; }
+        }];
         gInFit = NO;
+        gLastFitRoom = room;
         gFitCount++;
         UIWindowScene *sc = DuoCurrentScene();
         DuoLog(@"fit #%lu room=%.0fx%.0f design=%.0fx%.0f %@ | scene=%@ o=%ld win=%@ sup=%@",
@@ -1035,6 +1060,22 @@ static void DuoHealTouch(UIView *v, UIEvent *event) {
     DuoLog(@"healed orphaned touch ff=%d btn=%d", ff != NULL ? 1 : 0, btn);
 }
 
+// v28: after an orientation / room change the fingers held before it are gone
+// (UIKit cancels them during rotation). Clear our forwarding bookkeeping and
+// any orphaned SDL press so the very next tap starts from a clean state.
+static void DuoResetTouchState(void) {
+    if (gFwdTouches) [gFwdTouches removeAllObjects];
+    UIWindowScene *sc = DuoCurrentScene();
+    if (sc) {
+        for (UIWindow *w in sc.windows) {
+            UIView *sv = DuoSDLViewInTree(w);
+            if (sv) DuoClearStoredFinger(sv);
+        }
+    }
+    DuoForceMouseUp();
+    gHealTotal++;
+}
+
 // v22: after the last finger of a touch event is lifted, SDL must hold neither
 // a stored finger nor a pressed mouse button. If it still does (the matching
 // end was cancelled by the system / a display rotation / never delivered),
@@ -1171,7 +1212,10 @@ static void DuoRefitAll(void) {
 }
 
 static void DuoScheduleRefit(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        DuoRefitAll();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         DuoRefitAll();
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1195,7 +1239,7 @@ static NSString *DuoGeomString(void) {
     if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v27 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v28 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
                           w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
@@ -1332,10 +1376,26 @@ static void DuoUpdateHud(void) {
            prev ? NSStringFromCGRect(prev.bounds) : @"nil", NSStringFromCGRect(sb), (long)o,
            real.width, real.height, ok ? 1 : 0, (unsigned long)ws.windows.count);
     gLastLoggedOrientation = (long)o;
+    BOOL roomChanged = ok && (fabs(sb.size.width - gLastFitRoom.width) > 2.0 ||
+                              fabs(sb.size.height - gLastFitRoom.height) > 2.0);
     if (ok) {
-        for (UIWindow *w in ws.windows) {
-            // v22: only use the validated rect; DuoFitWindow re-syncs + refits.
-            DuoFitWindow(w);
+        [UIView performWithoutAnimation:^{
+            for (UIWindow *w in ws.windows) {
+                // v22: only use the validated rect; DuoFitWindow re-syncs + refits.
+                DuoFitWindow(w);
+            }
+        }];
+        if (roomChanged) {
+            // v28: clean up the input state left over from the old orientation
+            // and force UIKit to lay the windows out in the new room without
+            // any rotation-residue snapshot.
+            DuoResetTouchState();
+            [UIView performWithoutAnimation:^{
+                for (UIWindow *w in ws.windows) {
+                    [w setNeedsLayout];
+                    [w layoutIfNeeded];
+                }
+            }];
         }
     }
     // v21/v22: UIKit may still be finishing its own layout/animation when this
@@ -1447,7 +1507,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"===== loaded (rotate-to-fill v27 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    DuoLog(@"===== loaded (rotate-to-fill v28 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
     static dispatch_source_t watchdog;
     watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (watchdog) {
