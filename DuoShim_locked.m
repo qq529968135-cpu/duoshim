@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v22, full-screen + rotation fix)
+// DuoShim (rotate-to-fill v23, full-screen + rotation fix + screen-size lock)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -229,6 +229,28 @@
 //     -install_name @executable_path/DuoShim.dylib \
 //     -o DuoShim.dylib DuoShim_locked.m \
 //     -framework UIKit -framework Foundation -framework CoreGraphics
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// v23 changes (v22 field log analysis, 2713 lines / 7 launches):
+//   v22 fixed full-screen menus/battle/town (1024x768 canvas) and almost all
+//   rotation-loss cases. The one failure left in the log:
+//     78.724  coordspace now={{0,0},{678,466}} real=678x466 valid=1
+//             window frame {{0,0},{951,669}} -> scene {{0,0},{678,466}}
+//             fit room=678x466 ... T0.66,0.00,0.00,0.61 (picture shrunk to the
+//             top-left corner of the still-inner display; all taps right/below
+//             678x466 stopped working)
+//   The device briefly reported a completely different screen size (678x466,
+//   the folded/outer display shape) while the game was still on the 951x669
+//   inner display, with no scene/foreground transition. v22 trusted it because
+//   its "real screen" was re-read live, so the scene rect looked valid.
+//   v23 locks the base screen size for the process lifetime (re-sampled only
+//   when a scene connects or the app returns to the foreground), so a running
+//   game can never be re-fitted to a transient shape. The field log's cases:
+//     * launches on the outer 678x466 display -> base = 678x466 -> fills it
+//     * launch on inner 951x669, mid-session morph -> ignored, geometry kept
+//   Other v22 log observations kept in v23:
+//     * startup on the inner display can begin with a transient 469x669 scene
+//       rect for ~0.8s; it is rejected as before (base is already 951x669).
 // ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -495,12 +517,24 @@ static void DuoAttach(UIWindow *w) {
 // swizzle above, selector -duo_bounds holds the ORIGINAL -[UIScreen bounds]
 // implementation, so calling it returns the true display bounds regardless of
 // the canvas override.
+// v23: locked for the process lifetime once a scene exists; re-sampled only
+// from DuoResetBaseScreen (scene connect / foreground). A running game must
+// not be re-fitted because the device momentarily reports another shape.
+static CGSize gBaseScreen;
+static BOOL gBaseScreenValid;
+
 static CGSize DuoRealScreenSize(void) {
+    if (gBaseScreenValid) return gBaseScreen;
     UIWindowScene *sc = DuoCurrentScene();
     UIScreen *scr = sc ? sc.screen : UIScreen.mainScreen;
     if (!scr) return CGSizeZero;
     CGRect r = [scr duo_bounds];
     if (r.size.width < r.size.height) { CGFloat t = r.size.width; r.size.width = r.size.height; r.size.height = t; }
+    if (sc && r.size.width >= 1 && r.size.height >= 1) {
+        gBaseScreen = r.size;
+        gBaseScreenValid = YES;
+        DuoLog(@"base screen locked %.0fx%.0f", r.size.width, r.size.height);
+    }
     return r.size;
 }
 
@@ -705,6 +739,21 @@ static void DuoEnsureScene(UIWindow *w) {
 }
 
 static BOOL gWarnedBadScene;
+
+// v23: allow the base screen to be re-sampled at the only moments where the
+// device may legitimately have changed display: a new scene connected, or the
+// app coming back to the foreground.
+static void DuoResetBaseScreen(const char *why) {
+    CGSize old = gBaseScreenValid ? gBaseScreen : CGSizeZero;
+    gBaseScreenValid = NO;
+    CGSize now = DuoRealScreenSize();
+    gWarnedBadScene = NO;
+    if (now.width != old.width || now.height != old.height) {
+        DuoLog(@"base screen reset (%s): %.0fx%.0f -> %.0fx%.0f", why, old.width, old.height,
+               now.width, now.height);
+    }
+}
+
 static void DuoSyncWindowToScene(UIWindow *w) {
     DuoEnsureScene(w);
     UIWindowScene *sc = nil;
@@ -1071,7 +1120,7 @@ static NSString *DuoGeomString(void) {
     if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v22 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v23 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
                           w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
@@ -1187,6 +1236,8 @@ static void DuoUpdateHud(void) {
     // Drop any saved scene state so a previous (bad) orientation doesn't stick
     // across relaunches.
     session.stateRestorationActivity = nil;
+    // v23: a freshly connected scene may be on the other display -> re-sample.
+    DuoResetBaseScreen("scene connected");
     DuoLog(@"scene connected bounds=%@ screen=%@ scale=%.1f o=%ld",
            NSStringFromCGRect(gScene.coordinateSpace.bounds),
            NSStringFromCGRect(gScene.screen.bounds), gScene.screen.scale,
@@ -1215,6 +1266,7 @@ static void DuoUpdateHud(void) {
     }
 }
 - (void)sceneDidBecomeActive:(UIScene *)s {
+    DuoResetBaseScreen("became active");
     DuoLog(@"sceneDidBecomeActive bounds=%@",
            [s isKindOfClass:UIWindowScene.class] ? NSStringFromCGRect(((UIWindowScene *)s).coordinateSpace.bounds) : @"n/a");
     [self forward:@selector(applicationDidBecomeActive:)];
@@ -1231,6 +1283,7 @@ static void DuoUpdateHud(void) {
 }
 - (void)sceneWillEnterForeground:(UIScene *)s {
     DuoLog(@"sceneWillEnterForeground");
+    DuoResetBaseScreen("will enter foreground");
     [self forward:@selector(applicationWillEnterForeground:)];
     DuoRefitAll();
     DuoScheduleRefit();
@@ -1363,7 +1416,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"===== loaded (rotate-to-fill v22) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    DuoLog(@"===== loaded (rotate-to-fill v23) canvas=%dx%d =====", gCanvasW, gCanvasH);
     static dispatch_source_t watchdog;
     watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (watchdog) {
