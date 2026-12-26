@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v23, full-screen + rotation fix + screen-size lock)
+// DuoShim (rotate-to-fill v24 final, release build: full-screen + rotation fix)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -231,26 +231,36 @@
 //     -framework UIKit -framework Foundation -framework CoreGraphics
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// v23 changes (v22 field log analysis, 2713 lines / 7 launches):
-//   v22 fixed full-screen menus/battle/town (1024x768 canvas) and almost all
-//   rotation-loss cases. The one failure left in the log:
-//     78.724  coordspace now={{0,0},{678,466}} real=678x466 valid=1
-//             window frame {{0,0},{951,669}} -> scene {{0,0},{678,466}}
-//             fit room=678x466 ... T0.66,0.00,0.00,0.61 (picture shrunk to the
-//             top-left corner of the still-inner display; all taps right/below
-//             678x466 stopped working)
-//   The device briefly reported a completely different screen size (678x466,
-//   the folded/outer display shape) while the game was still on the 951x669
-//   inner display, with no scene/foreground transition. v22 trusted it because
-//   its "real screen" was re-read live, so the scene rect looked valid.
-//   v23 locks the base screen size for the process lifetime (re-sampled only
-//   when a scene connects or the app returns to the foreground), so a running
-//   game can never be re-fitted to a transient shape. The field log's cases:
-//     * launches on the outer 678x466 display -> base = 678x466 -> fills it
-//     * launch on inner 951x669, mid-session morph -> ignored, geometry kept
-//   Other v22 log observations kept in v23:
-//     * startup on the inner display can begin with a transient 469x669 scene
-//       rect for ~0.8s; it is rejected as before (base is already 951x669).
+// v24 changes (revert of the v23 screen-size lock):
+//   v23 locked the "base screen size" for the process lifetime and only
+//   re-sampled it on scene connect / foreground. The field log shows that a
+//   real fold / unfold between the inner (951x669) and outer (678x466) display
+//   changes the scene coordinate space WITHOUT any scene lifecycle callback:
+//     13.783  coordspace now=678x466   (fold)   -> v23 rejected it
+//     33.498  coordspace now=951x669   (unfold) -> v23 rejected it
+//     85.793  fold / 107.756 unfold             -> rejected again
+//   So the window followed the new display (UIKit resizes it), while the SDL
+//   view kept the old transform (e.g. window 951x669 but picture scaled to
+//   678x466 in the top-left, or a 90-degree-rotated picture on the 678x466
+//   window) until the screen was turned off/on and sceneDidBecomeActive
+//   re-sampled the base.
+//   The 78.724 event that motivated v23 was in fact a normal fold onto the
+//   outer display (taps there reached SDL normally afterwards), not a bogus
+//   size report. v24 therefore restores v22's live screen-size validation:
+//   every scene rect is checked against the live -[UIScreen bounds] (both
+//   orientations) so fold / unfold / rotation are followed immediately, while
+//   transient rects ({0,198,...} origins, {469,669} startup shapes, etc.) are
+//   still rejected. Everything else is unchanged from v22.
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// v24 final (release build):
+//   Same behaviour as v22 / v24 (1024x768 UI canvas, validated scene rects,
+//   live screen-size check, watchdog refit, touch heal, duo.cfg canvas=auto).
+//   All field diagnostics are compiled OUT for the release:
+//     * no on-screen status strip (HUD label is never created),
+//     * no Documents/duoshim.log and no NSLog (DUO_DIAG 0),
+//     * no diagnostic string formatting on the touch hot path.
+//   To re-enable diagnostics for a debug build, set DUO_DIAG to 1 below.
 // ---------------------------------------------------------------------------
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -288,6 +298,11 @@ static unsigned long gTouchEventSeq;  /* v22: bumped for every touch event */
 static BOOL gInHud;                   /* v22: reentrancy guard for DuoUpdateHud */
 static long gLastLoggedOrientation;
 
+// v24 final: release build turns diagnostics off. With DUO_DIAG 0 every
+// DuoLog(...) call site compiles to ((void)0) -- arguments are NOT evaluated,
+// so there is no NSLog, no file writing and no string formatting at all.
+#define DUO_DIAG 0
+#if DUO_DIAG
 static void DuoLog(NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -307,6 +322,12 @@ static void DuoLog(NSString *fmt, ...) {
         fflush(gLog);
     }
 }
+#else
+#define DuoLog(...) ((void)0)
+#endif
+
+// Release marker kept in the binary so the dylib can always be identified.
+static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v24 final (release)";
 
 static UIView *DuoSDLViewForWindow(UIWindow *w);
 static void DuoRefitAll(void);
@@ -418,7 +439,7 @@ static void DuoAttach(UIWindow *w) {
     if (!scene) { [gPendingWindows addObject:w]; return; }
     if (w.windowScene != scene) {
         w.windowScene = scene;
-        NSLog(@"[DuoShim] attached window %@ frame=%@ scene=%@ screen=%@", w.class,
+        DuoLog(@"attached window %@ frame=%@ scene=%@ screen=%@", NSStringFromClass(w.class),
               NSStringFromCGRect(w.frame), NSStringFromCGRect(scene.coordinateSpace.bounds),
               NSStringFromCGRect(scene.screen.bounds));
     }
@@ -517,24 +538,12 @@ static void DuoAttach(UIWindow *w) {
 // swizzle above, selector -duo_bounds holds the ORIGINAL -[UIScreen bounds]
 // implementation, so calling it returns the true display bounds regardless of
 // the canvas override.
-// v23: locked for the process lifetime once a scene exists; re-sampled only
-// from DuoResetBaseScreen (scene connect / foreground). A running game must
-// not be re-fitted because the device momentarily reports another shape.
-static CGSize gBaseScreen;
-static BOOL gBaseScreenValid;
-
 static CGSize DuoRealScreenSize(void) {
-    if (gBaseScreenValid) return gBaseScreen;
     UIWindowScene *sc = DuoCurrentScene();
     UIScreen *scr = sc ? sc.screen : UIScreen.mainScreen;
     if (!scr) return CGSizeZero;
     CGRect r = [scr duo_bounds];
     if (r.size.width < r.size.height) { CGFloat t = r.size.width; r.size.width = r.size.height; r.size.height = t; }
-    if (sc && r.size.width >= 1 && r.size.height >= 1) {
-        gBaseScreen = r.size;
-        gBaseScreenValid = YES;
-        DuoLog(@"base screen locked %.0fx%.0f", r.size.width, r.size.height);
-    }
     return r.size;
 }
 
@@ -739,20 +748,6 @@ static void DuoEnsureScene(UIWindow *w) {
 }
 
 static BOOL gWarnedBadScene;
-
-// v23: allow the base screen to be re-sampled at the only moments where the
-// device may legitimately have changed display: a new scene connected, or the
-// app coming back to the foreground.
-static void DuoResetBaseScreen(const char *why) {
-    CGSize old = gBaseScreenValid ? gBaseScreen : CGSizeZero;
-    gBaseScreenValid = NO;
-    CGSize now = DuoRealScreenSize();
-    gWarnedBadScene = NO;
-    if (now.width != old.width || now.height != old.height) {
-        DuoLog(@"base screen reset (%s): %.0fx%.0f -> %.0fx%.0f", why, old.width, old.height,
-               now.width, now.height);
-    }
-}
 
 static void DuoSyncWindowToScene(UIWindow *w) {
     DuoEnsureScene(w);
@@ -1120,7 +1115,7 @@ static NSString *DuoGeomString(void) {
     if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v23 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v24f S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
                           w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
@@ -1141,49 +1136,9 @@ static NSString *DuoGeomString(void) {
 }
 
 static void DuoUpdateHud(void) {
-    if (gInHud) return;
-    gInHud = YES;
-    if (!gHud) {
-        gHud = [[UILabel alloc] initWithFrame:CGRectZero];
-        gHud.font = [UIFont monospacedDigitSystemFontOfSize:8 weight:UIFontWeightMedium];
-        gHud.textColor = UIColor.yellowColor;
-        gHud.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
-        gHud.numberOfLines = 2;
-        gHud.lineBreakMode = NSLineBreakByClipping;
-        gHud.adjustsFontSizeToFitWidth = YES;
-        gHud.minimumScaleFactor = 0.7;
-        gHud.userInteractionEnabled = NO;
-    }
-    // v22: resolve the window that REALLY contains the SDL view (own tree
-    // only); the old code used DuoSDLViewForWindow() which falls back to other
-    // windows of the scene, so it regularly picked a non-game window and the
-    // label was never on screen.
-    UIWindow *w = nil;
-    UIView *sv = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if (![s isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *x in ((UIWindowScene *)s).windows) {
-            UIView *cand = DuoSDLViewInTree(x);
-            if (cand && (!w || x.isKeyWindow)) { w = x; sv = cand; }
-        }
-    }
-    if (!w || !sv) { gInHud = NO; return; }
-    if (gHud.superview != w) {
-        [w addSubview:gHud];
-        DuoLog(@"HUD added to window %@ frame=%@", NSStringFromClass(w.class), NSStringFromCGRect(w.frame));
-    }
-    if (gHud.hidden) gHud.hidden = NO;
-    if (w.subviews.lastObject != gHud) [w bringSubviewToFront:gHud];
-    CGRect hf = CGRectMake(4, 4, MIN(600, w.bounds.size.width - 8), 34);
-    if (!CGRectEqualToRect(gHud.frame, hf)) gHud.frame = hf;
-    NSString *txt = [NSString stringWithFormat:@"%@\nx%lu b%lu k%d f%lu hl%lu ff%d bt%d u%lu p%lu",
-                     DuoGeomString(), gTouchEvents, gTouchBegans, gLastHit, gFwdCount,
-                     gHealTotal, gFfFlag, gBtnState, gCoordCount, gFitCount];
-    if (![txt isEqualToString:gHudLastText]) {
-        gHudLastText = txt;
-        gHud.text = txt;
-    }
-    gInHud = NO;
+    // v24 final: no on-screen status strip in the release build.
+    (void)gInHud;
+    (void)gHud;
 }
 
 @interface UIWindow (DuoShimLayout)
@@ -1236,8 +1191,6 @@ static void DuoUpdateHud(void) {
     // Drop any saved scene state so a previous (bad) orientation doesn't stick
     // across relaunches.
     session.stateRestorationActivity = nil;
-    // v23: a freshly connected scene may be on the other display -> re-sample.
-    DuoResetBaseScreen("scene connected");
     DuoLog(@"scene connected bounds=%@ screen=%@ scale=%.1f o=%ld",
            NSStringFromCGRect(gScene.coordinateSpace.bounds),
            NSStringFromCGRect(gScene.screen.bounds), gScene.screen.scale,
@@ -1266,7 +1219,6 @@ static void DuoUpdateHud(void) {
     }
 }
 - (void)sceneDidBecomeActive:(UIScene *)s {
-    DuoResetBaseScreen("became active");
     DuoLog(@"sceneDidBecomeActive bounds=%@",
            [s isKindOfClass:UIWindowScene.class] ? NSStringFromCGRect(((UIWindowScene *)s).coordinateSpace.bounds) : @"n/a");
     [self forward:@selector(applicationDidBecomeActive:)];
@@ -1283,7 +1235,6 @@ static void DuoUpdateHud(void) {
 }
 - (void)sceneWillEnterForeground:(UIScene *)s {
     DuoLog(@"sceneWillEnterForeground");
-    DuoResetBaseScreen("will enter foreground");
     [self forward:@selector(applicationWillEnterForeground:)];
     DuoRefitAll();
     DuoScheduleRefit();
@@ -1416,7 +1367,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"===== loaded (rotate-to-fill v23) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    DuoLog(@"===== loaded (rotate-to-fill v24 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
     static dispatch_source_t watchdog;
     watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (watchdog) {
