@@ -1032,7 +1032,8 @@ static void DuoUpdateHud(void) {
     }
 }
 - (void)sceneDidBecomeActive:(UIScene *)s {
-    DuoLog(@"sceneDidBecomeActive bounds=%@", NSStringFromCGRect(s.coordinateSpace.bounds));
+    DuoLog(@"sceneDidBecomeActive bounds=%@",
+           [s isKindOfClass:UIWindowScene.class] ? NSStringFromCGRect(((UIWindowScene *)s).coordinateSpace.bounds) : @"n/a");
     [self forward:@selector(applicationDidBecomeActive:)];
     DuoRefitAll();
     DuoScheduleRefit();
