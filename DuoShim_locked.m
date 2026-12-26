@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v16, release build - no diagnostics)
+// DuoShim (rotate-to-fill v20, release build - no diagnostics)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -119,6 +119,53 @@
 //   makeKeyAndVisible also runs one fit right after showing. Rotate-to-fill and
 //   every touch fix from v9-v16 are unchanged.
 //
+// v19 changes (v18: main menu and battle screen letterboxed while the adventure
+// map filled the screen; only happened when the inner display was launched
+// portrait):
+//   v18 synced the window to the portrait scene, so SDL's ORIGINAL bounds
+//   (-[UIScreen bounds]) was already swizzled to landscape (951x669) but
+//   -[UIScreen applicationFrame] was NOT: in portrait UIKit insets the
+//   application frame by the status bar / safe area (669 x 873), which SDL's
+//   SetupWindowData orients to a 873x669 logical window. The game then
+//   aspect-fits its fixed menu/battle UI (873x669, ratio 1.3046) into the real
+//   951x669 GL drawable, leaving ~39pt black bars on the left and right (seen
+//   top/bottom when the view is rotated 90 degrees on a portrait display).
+//   The adventure map renders at the native drawable size, so it filled.
+//   Fix: swizzle -[UIScreen applicationFrame] to return the same normalized
+//   landscape full-screen bounds as -[UIScreen bounds], so SDL's window, GL
+//   view and the game's logical resolution are 951x669 from the start.
+//
+// v20 changes (v18/v19: launching the inner display held portrait sometimes
+// showed a scrambled / misplaced picture; not every launch):
+//   Two timing races made the pinned "design" size (what SDL actually renders,
+//   i.e. its GL viewport) disagree with the view's real SDL logical size:
+//   1. SDL learns its logical size from +[UIScreen mainScreen] at SDL_Init.
+//      SDL_main runs from -[SDLUIKitDelegate postFinishLaunch], scheduled with
+//      afterDelay:0 right at didFinishLaunching. Depending on whether the
+//      UIScene connects before that timer fires, the mainScreen swizzle fell
+//      back to the SYSTEM main screen (on iPhone Duo possibly the other
+//      display), giving SDL a different logical size than the real display.
+//      v20 defers the first postFinishLaunch until the scene is connected
+//      (self-rescheduling every 30ms, hard timeout 1.5s) so SDL always sees
+//      the scene's screen / normalized bounds / applicationFrame.
+//   2. DuoPinIfNeeded used to pin the view's bounds at whatever moment it first
+//      ran. If UIKit had already autoresized the SDL view to a portrait window
+//      (669x951), the size was normalized to landscape 951x669 - which only
+//      matches SDL when SDL's logical viewport is indeed 951x669. In v18 SDL's
+//      logical window was 873x669 (inset applicationFrame), so a pin taken
+//      after the autoresize locked a 951x669 design onto an 873x669 GL
+//      viewport: the fit stretched the view, resize-buffer followed, but the
+//      frozen glViewport did not -> scrambled / offset picture (intermittent,
+//      depending on whether pin ran before or after the autoresize).
+//      v20 swizzles -[SDL_uikitview initWithFrame:] (also used by
+//      SDL_uikitopenglview's super init) and records the exact size SDL itself
+//      passed when creating the view. That size IS the GL logical size /
+//      viewport; the pin uses it verbatim (no landscape normalization) when
+//      available, falling back to the old behaviour only if no creation size
+//      was captured.
+//   Everything else (v17 binary patch untouched, v19 applicationFrame,
+//   rotate-to-fill, v9-v16 touch fixes) is unchanged.
+//
 // Build (iOS SDK 16.0+):
 //   SDK=$(xcrun -sdk iphoneos --show-sdk-path)
 //   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
@@ -143,6 +190,7 @@ static void DuoFitWindow(UIWindow *w);
 
 static NSHashTable<UIWindow *> *gPendingWindows;
 static UIWindowScene *gScene;
+static const void *kCreateKey = &kCreateKey;   /* v20: size SDL passed to initWithFrame: */
 
 static UIWindowScene *DuoCurrentScene(void) {
     UIApplication *app = UIApplication.sharedApplication;
@@ -152,6 +200,65 @@ static UIWindowScene *DuoCurrentScene(void) {
         if ([s isKindOfClass:UIWindowScene.class]) { gScene = (UIWindowScene *)s; break; }
     }
     return gScene;
+}
+
+// ---- v20: defer SDL_main until the UIScene has connected --------------------------------
+// SDLUIKitDelegate schedules -postFinishLaunch (which runs SDL_main -> SDL_Init ->
+// UIKit_AddDisplay / UIKit_CreateWindow) with performSelector:afterDelay:0 inside
+// application:didFinishLaunchingWithOptions:. If that timer fires before the UIScene
+// connects, +[UIScreen mainScreen] has no scene to point at and SDL picks up the
+// system main screen (on iPhone Duo possibly the other display), freezing a different
+// logical size / GL viewport than the display the game is really shown on.
+// Reschedule the first call a few milliseconds later until the scene is connected.
+static IMP gOrigPostFinish;
+static BOOL gPostRan;
+static BOOL gPostPending;
+static CFAbsoluteTime gLaunchTime;
+
+static void duo_post_finish_impl(id self, SEL _cmd) {
+    if (gPostRan) return;
+    if (!gScene && (CFAbsoluteTimeGetCurrent() - gLaunchTime) < 1.5) {
+        if (!gPostPending) {
+            gPostPending = YES;
+            NSLog(@"[DuoShim] postFinishLaunch deferred until scene connects");
+        }
+        __weak id ws = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gPostRan) return;
+            id s = ws;
+            if (!s) return;
+            if (gScene || (CFAbsoluteTimeGetCurrent() - gLaunchTime) >= 1.5) {
+                gPostRan = YES;
+                gPostPending = NO;
+                NSLog(@"[DuoShim] postFinishLaunch running (scene=%@)", gScene ? @"yes" : @"no");
+                ((void (*)(id, SEL))gOrigPostFinish)(s, _cmd);
+            } else {
+                duo_post_finish_impl(s, _cmd);
+            }
+        });
+        return;
+    }
+    gPostRan = YES;
+    gPostPending = NO;
+    ((void (*)(id, SEL))gOrigPostFinish)(self, _cmd);
+}
+
+// ---- v20: record the exact view size SDL itself creates ----------------------------------
+// -[SDL_uikitopenglview initWithFrame:scale:...] calls [super initWithFrame:] on
+// SDL_uikitview, so hooking SDL_uikitview's initWithFrame: catches both the plain
+// SDL view and the GL view with the frame SDL chose (window->w x window->h = the
+// size its GL viewport is set to). Stored per view; the pin uses it as the design.
+static IMP gOrigSDLViewInit;
+
+static id duo_sdlview_initWithFrame(id self, SEL _cmd, CGRect f) {
+    id v = ((id (*)(id, SEL, CGRect))gOrigSDLViewInit)(self, _cmd, f);
+    if (v && f.size.width >= 1 && f.size.height >= 1) {
+        objc_setAssociatedObject(v, kCreateKey, [NSValue valueWithCGSize:f.size],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSLog(@"[DuoShim] SDL view %@ created %.0fx%.0f", NSStringFromClass([v class]),
+              f.size.width, f.size.height);
+    }
+    return v;
 }
 
 static void DuoAttach(UIWindow *w) {
@@ -206,6 +313,7 @@ static void DuoAttach(UIWindow *w) {
 
 @interface UIScreen (DuoShimBounds)
 - (CGRect)duo_bounds;
+- (CGRect)duo_applicationFrame;
 @end
 @implementation UIScreen (DuoShimBounds)
 // SDL 2.0.3 sizes its window/renderer/viewport from +[UIScreen mainScreen].bounds
@@ -217,6 +325,16 @@ static void DuoAttach(UIWindow *w) {
         CGFloat t = r.size.width; r.size.width = r.size.height; r.size.height = t;
     }
     return r;
+}
+// v19: SDL also reads -[UIScreen applicationFrame] (SetupWindowData /
+// UIKit_GL_CreateContext when the window is not flagged fullscreen). In a
+// portrait launch UIKit insets it by the status bar / safe area, giving SDL a
+// smaller logical window (e.g. 873x669); the game then letterboxes menus and
+// battle inside the real 951x669 drawable. Answer with the same normalized
+// landscape full-screen bounds as -bounds (which is our duo_bounds IMP after
+// the swizzle below).
+- (CGRect)duo_applicationFrame {
+    return [self bounds];
 }
 @end
 
@@ -255,7 +373,6 @@ static void DuoApplyFit(UIView *v) {
     if (!v.userInteractionEnabled) v.userInteractionEnabled = YES;
 
     CGSize design = d.CGSizeValue;
-    if (design.width < design.height) { CGFloat t = design.width; design.width = design.height; design.height = t; }
     CGSize room = win.bounds.size;
     if (design.width < 1 || design.height < 1 || room.width < 1 || room.height < 1) return;
 
@@ -322,10 +439,19 @@ static void DuoPinIfNeeded(UIView *v) {
     if (![NSStringFromClass(v.class) hasPrefix:@"SDL_"]) return;
     CGSize z = v.bounds.size;
     if (z.width < 1 || z.height < 1) return;
-    // Normalize the design size to landscape (SDL's logical viewport is
-    // landscape because statusBarOrientation is always LandscapeRight), so
-    // drawable == viewport and the game renders undistorted.
-    if (z.width < z.height) { CGFloat t = z.width; z.width = z.height; z.height = t; }
+    // v20: prefer the size SDL itself passed to -[SDL_uikitview initWithFrame:].
+    // That is the logical size SDL's GL viewport is frozen at; it must be used
+    // verbatim, never re-derived from UIKit's (possibly autoresized) bounds.
+    NSValue *cv = objc_getAssociatedObject(v, kCreateKey);
+    BOOL authoritative = NO;
+    if (cv && cv.CGSizeValue.width >= 1 && cv.CGSizeValue.height >= 1) {
+        z = cv.CGSizeValue;
+        authoritative = YES;
+    }
+    // Legacy fallback (no creation size captured): normalize the design size to
+    // landscape (SDL's logical viewport is landscape because statusBarOrientation
+    // is always LandscapeRight).
+    if (!authoritative && z.width < z.height) { CGFloat t = z.width; z.width = z.height; z.height = t; }
     objc_setAssociatedObject(v, kDesignKey, [NSValue valueWithCGSize:z], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     Class base = object_getClass(v);
     NSString *name = [@"DuoPinned_" stringByAppendingString:NSStringFromClass(base)];
@@ -726,6 +852,25 @@ static void DuoSwizzle(Class c, SEL a, SEL b) {
 __attribute__((constructor)) static void DuoShimInit(void) {
     gPendingWindows = [NSHashTable weakObjectsHashTable];
     gFwdTouches = [NSMutableSet set];
+    gLaunchTime = CFAbsoluteTimeGetCurrent();
+    // v20: hold SDL_main until the UIScene connected (so UIScreen swizzles see the scene).
+    Class sdlDel = NSClassFromString(@"SDLUIKitDelegate");
+    if (sdlDel) {
+        Method m = class_getInstanceMethod(sdlDel, sel_registerName("postFinishLaunch"));
+        if (m) {
+            gOrigPostFinish = method_getImplementation(m);
+            method_setImplementation(m, (IMP)duo_post_finish_impl);
+        }
+    }
+    // v20: capture the authoritative SDL logical view size at view creation.
+    Class sdlView = NSClassFromString(@"SDL_uikitview");
+    if (sdlView) {
+        Method m = class_getInstanceMethod(sdlView, @selector(initWithFrame:));
+        if (m) {
+            gOrigSDLViewInit = method_getImplementation(m);
+            method_setImplementation(m, (IMP)duo_sdlview_initWithFrame);
+        }
+    }
     DuoSwizzle(UIWindow.class, @selector(initWithFrame:), @selector(duo_initWithFrame:));
     DuoSwizzle(UIWindow.class, @selector(makeKeyAndVisible), @selector(duo_makeKeyAndVisible));
     DuoSwizzle(UIWindow.class, @selector(layoutSubviews), @selector(duo_layoutSubviews));
@@ -733,6 +878,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(object_getClass(UIScreen.class), @selector(mainScreen), @selector(duo_mainScreen));
     DuoSwizzle(object_getClass(UIScreen.class), @selector(screens), @selector(duo_screens));
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
+    DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    NSLog(@"[DuoShim] loaded (rotate-to-fill v18)");
+    NSLog(@"[DuoShim] loaded (rotate-to-fill v20)");
 }
