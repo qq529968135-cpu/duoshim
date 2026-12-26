@@ -1,4 +1,4 @@
-// DuoShim (rotate-to-fill v26 final, release build: full-screen + rotation fix)
+// DuoShim (rotate-to-fill v26d DIAGNOSTIC build: HUD strip + duoshim.log)
 // ---------------------------------------------------------------------------
 // Based on the upstream DuoShim.m from thearchitected/heroes3-duo-patch.
 //
@@ -330,7 +330,7 @@ static long gLastLoggedOrientation;
 // v24 final: release build turns diagnostics off. With DUO_DIAG 0 every
 // DuoLog(...) call site compiles to ((void)0) -- arguments are NOT evaluated,
 // so there is no NSLog, no file writing and no string formatting at all.
-#define DUO_DIAG 0
+#define DUO_DIAG 1
 #if DUO_DIAG
 static void DuoLog(NSString *fmt, ...) {
     va_list ap;
@@ -356,7 +356,7 @@ static void DuoLog(NSString *fmt, ...) {
 #endif
 
 // Release marker kept in the binary so the dylib can always be identified.
-static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v26 final (release)";
+static const char kDuoVersionMarker[] __attribute__((used)) = "rotate-to-fill v26d diag";
 
 static UIView *DuoSDLViewForWindow(UIWindow *w);
 static void DuoRefitAll(void);
@@ -1180,8 +1180,9 @@ static NSString *DuoGeomString(void) {
     if (w) v = DuoSDLViewInTree(w);
     CGRect sb = sc ? sc.coordinateSpace.bounds : CGRectZero;
     UIInterfaceOrientation io = sc ? sc.interfaceOrientation : 0;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"v26 S%.0fx%.0f o%ld W%.0f,%.0f,%.0fx%.0f C%d,%d",
+    NSMutableString *s = [NSMutableString stringWithFormat:@"v26d S%.0fx%.0f o%ld O%d W%.0f,%.0f,%.0fx%.0f C%d,%d",
                           sb.size.width, sb.size.height, (long)io,
+                          DuoIsOuterScreen() ? 1 : 0,
                           w ? w.frame.origin.x : -1.0, w ? w.frame.origin.y : -1.0,
                           w ? w.frame.size.width : -1.0, w ? w.frame.size.height : -1.0,
                           gCanvasW, gCanvasH];
@@ -1201,9 +1202,45 @@ static NSString *DuoGeomString(void) {
 }
 
 static void DuoUpdateHud(void) {
-    // v24 final: no on-screen status strip in the release build.
-    (void)gInHud;
-    (void)gHud;
+    if (gInHud) return;
+    gInHud = YES;
+    if (!gHud) {
+        gHud = [[UILabel alloc] initWithFrame:CGRectZero];
+        gHud.font = [UIFont monospacedDigitSystemFontOfSize:8 weight:UIFontWeightMedium];
+        gHud.textColor = UIColor.yellowColor;
+        gHud.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
+        gHud.numberOfLines = 2;
+        gHud.lineBreakMode = NSLineBreakByClipping;
+        gHud.adjustsFontSizeToFitWidth = YES;
+        gHud.minimumScaleFactor = 0.7;
+        gHud.userInteractionEnabled = NO;
+    }
+    UIWindow *w = nil;
+    UIView *sv = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *x in ((UIWindowScene *)s).windows) {
+            UIView *cand = DuoSDLViewInTree(x);
+            if (cand && (!w || x.isKeyWindow)) { w = x; sv = cand; }
+        }
+    }
+    if (!w || !sv) { gInHud = NO; return; }
+    if (gHud.superview != w) {
+        [w addSubview:gHud];
+        DuoLog(@"HUD added to window %@ frame=%@", NSStringFromClass(w.class), NSStringFromCGRect(w.frame));
+    }
+    if (gHud.hidden) gHud.hidden = NO;
+    if (w.subviews.lastObject != gHud) [w bringSubviewToFront:gHud];
+    CGRect hf = CGRectMake(4, 4, MIN(600, w.bounds.size.width - 8), 34);
+    if (!CGRectEqualToRect(gHud.frame, hf)) gHud.frame = hf;
+    NSString *txt = [NSString stringWithFormat:@"%@\nx%lu b%lu k%d f%lu hl%lu ff%d bt%d u%lu p%lu",
+                     DuoGeomString(), gTouchEvents, gTouchBegans, gLastHit, gFwdCount,
+                     gHealTotal, gFfFlag, gBtnState, gCoordCount, gFitCount];
+    if (![txt isEqualToString:gHudLastText]) {
+        gHudLastText = txt;
+        gHud.text = txt;
+    }
+    gInHud = NO;
 }
 
 @interface UIWindow (DuoShimLayout)
@@ -1432,7 +1469,7 @@ __attribute__((constructor)) static void DuoShimInit(void) {
     DuoSwizzle(UIScreen.class, @selector(bounds), @selector(duo_bounds));
     DuoSwizzle(UIScreen.class, @selector(applicationFrame), @selector(duo_applicationFrame));
     DuoSwizzle(UIApplication.class, @selector(statusBarOrientation), @selector(duo_statusBarOrientation));
-    DuoLog(@"===== loaded (rotate-to-fill v26 final) canvas=%dx%d =====", gCanvasW, gCanvasH);
+    DuoLog(@"===== loaded (rotate-to-fill v26d diag) canvas=%dx%d =====", gCanvasW, gCanvasH);
     static dispatch_source_t watchdog;
     watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (watchdog) {
